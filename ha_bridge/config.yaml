@@ -1,0 +1,37 @@
+name: Omnismith Bridge
+version: "0.1.0"
+slug: ha_bridge
+description: Send Home Assistant state to an Omnismith project
+url: https://github.com/omnismith-apps/ha-bridge
+arch:
+  - amd64
+  - aarch64
+image: ghcr.io/omnismith-apps/ha-bridge-{arch}
+init: false
+startup: application
+boot: auto
+homeassistant_api: true
+map:
+  - type: homeassistant_config
+    read_only: true
+    path: /homeassistant
+options:
+  base_url: https://api.omnismith.io/v1
+  site_name: ""
+  include: []
+  exclude: []
+  sample_interval: 300
+  flush_interval: 60
+  log_level: info
+schema:
+  omnismith_token: password
+  project_id: str
+  base_url: url
+  site_name: str?
+  include:
+    - str
+  exclude:
+    - str
+  sample_interval: int(60,3600)
+  flush_interval: int(10,600)
+  log_level: list(debug|info|warning|error)

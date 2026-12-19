@@ -2,7 +2,7 @@ BINARY   := ha-bridge
 VERSION  ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS  := -s -w -X main.version=$(VERSION)
 
-.PHONY: all build run test test-race lint vet fmt tidy clean help
+.PHONY: all build run test test-race lint vet fmt tidy addon-image clean help
 
 all: fmt vet lint test build ## Full local gate
 
@@ -31,6 +31,10 @@ fmt: ## gofmt check (fails on unformatted files)
 tidy: ## go mod tidy and verify
 	go mod tidy
 	go mod verify
+
+addon-image: ## Build the add-on image for amd64 as ha-bridge:dev
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags '-s -w -X main.version=dev' -o ha_bridge/$(BINARY) ./cmd/$(BINARY)
+	docker build --build-arg BUILD_ARCH=amd64 --build-arg BUILD_VERSION=dev -t ha-bridge:dev ha_bridge
 
 clean: ## Remove build output
 	rm -rf bin coverage.out

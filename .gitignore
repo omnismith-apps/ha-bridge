@@ -1,5 +1,6 @@
 # Binaries
 /bin/
+/ha_bridge/ha-bridge
 coverage.out
 
 # Local secrets: never commit tokens
