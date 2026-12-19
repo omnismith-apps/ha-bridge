@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/http"
 	"sync"
 	"time"
 
@@ -14,8 +15,13 @@ import (
 )
 
 const (
-	// stepSize is the most items that one step reads from the queue.
-	stepSize = 100
+	// defaultStepSize is the most items that one step reads from the queue. A
+	// large step lets the publisher merge the points of one record.
+	defaultStepSize = 500
+	// defaultMaxItems and defaultMaxTime limit one flush, so that a long
+	// backlog does not keep the runner from its other work.
+	defaultMaxItems = 2000
+	defaultMaxTime  = 20 * time.Second
 	// ingestWorkers is the most metric requests that run at the same time.
 	ingestWorkers = 4
 	// pointsPerRequest is the most points in one metric request.
@@ -65,6 +71,14 @@ type Stats struct {
 	Sent, Dropped int
 	// Paused is true when Omnismith refused a write because of a quota. The caller must wait before the next flush.
 	Paused bool
+	// Limited is true when the flush ended at its limit and the queue still holds items. The caller can flush again soon.
+	Limited bool
+	// Waiting is true when the flush ended at an item that must wait, without an error. A record that is not there is an example.
+	Waiting bool
+	// Stalled is the number of flushes in a row that ended at the same item for a reason that is not an outage.
+	// StalledAt names that item.
+	Stalled   int
+	StalledAt string
 }
 
 // Publisher sends queued writes to Omnismith in the order of the queue.
@@ -75,9 +89,20 @@ type Publisher struct {
 	log *slog.Logger
 	now func() time.Time
 
+	stepSize, maxItems int
+	maxTime            time.Duration
+
 	// The fields below are used by the one goroutine that calls Flush.
 	refused map[string]bool      // records that Omnismith refused to create
 	missing map[string]time.Time // records that do not exist, with the time of the first check
+	stall   stall
+}
+
+// stall is the item that the last flushes could not move.
+type stall struct {
+	seq   uint64
+	n     int
+	label string
 }
 
 // New makes a publisher.
@@ -86,6 +111,7 @@ func New(q *queue.Queue, c *omni.Client, ids IDs, log *slog.Logger) *Publisher {
 		log = slog.Default()
 	}
 	return &Publisher{q: q, c: c, ids: ids, log: log, now: time.Now,
+		stepSize: defaultStepSize, maxItems: defaultMaxItems, maxTime: defaultMaxTime,
 		refused: map[string]bool{}, missing: map[string]time.Time{}}
 }
 
@@ -111,22 +137,25 @@ func (r *result) merge(o result) {
 	}
 }
 
-// Flush sends the queue once, in order, in steps of at most 100 items. It
-// returns when the queue is empty or when a write cannot go on. A network
-// error, a 429 and a 5xx keep the item in the queue and end the flush with an
-// error. A 402 does the same and sets Paused. A 4xx that belongs to one item
-// drops that item and the flush goes on.
+// Flush sends the queue once, in order. It returns when the queue is empty,
+// when a write cannot go on, or when the flush reaches its limit of items or
+// time. A network error, a 429 and a 5xx keep the item in the queue and end
+// the flush with an error. A 402 does the same and sets Paused. A 4xx that
+// belongs to one item drops that item and the flush goes on.
 func (p *Publisher) Flush(ctx context.Context) (Stats, error) {
 	var total Stats
+	start := time.Now()
+	processed := 0
 	for {
 		if err := ctx.Err(); err != nil {
 			return total, err
 		}
-		items, err := p.q.Peek(stepSize)
+		items, err := p.q.Peek(min(p.stepSize, p.maxItems-processed))
 		if err != nil {
 			return total, err
 		}
 		if len(items) == 0 {
+			p.stall = stall{}
 			return total, nil
 		}
 		res := p.step(ctx, items)
@@ -136,16 +165,47 @@ func (p *Publisher) Flush(ctx context.Context) (Stats, error) {
 		if err := p.q.AddDropped(uint64(res.dropped)); err != nil { //nolint:gosec // the count is not negative
 			return total, err
 		}
+		processed += len(res.acked)
 		total.Sent += res.sent
 		total.Dropped += res.dropped
 		total.Paused = total.Paused || res.paused
 		if res.stop || res.err != nil {
+			total.Waiting = res.err == nil && !res.paused
+			p.noteStop(&total, res)
 			return total, res.err
 		}
 		if len(res.acked) == 0 {
 			return total, errors.New("the publisher made no progress")
 		}
+		if processed >= p.maxItems || time.Since(start) >= p.maxTime {
+			p.stall = stall{}
+			total.Limited = p.q.Len() > 0
+			return total, nil
+		}
 	}
+}
+
+// noteStop counts the flushes that end at the same item. An item that waits
+// for a record, or that Omnismith answers with a 409 again and again, is a
+// stall. A network error, a quota pause and a busy server are not.
+func (p *Publisher) noteStop(total *Stats, res result) {
+	var api *omni.APIError
+	counts := !res.paused && (res.err == nil || (errors.As(res.err, &api) && api.Status == http.StatusConflict))
+	if !counts {
+		p.stall = stall{}
+		return
+	}
+	rest, err := p.q.Peek(1)
+	if err != nil || len(rest) == 0 {
+		p.stall = stall{}
+		return
+	}
+	if p.stall.seq == rest[0].Seq {
+		p.stall.n++
+	} else {
+		p.stall = stall{seq: rest[0].Seq, n: 1, label: name(rest[0])}
+	}
+	total.Stalled, total.StalledAt = p.stall.n, p.stall.label
 }
 
 // step works through the items in order. It ends at the first item that must wait.

@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -600,5 +601,141 @@ func TestPublisher_WritesTheRecordWithoutAReferenceThatCannotBeResolved(t *testi
 	}
 	if values[catalog.AttrName] != "Entity "+keyA {
 		t.Errorf("values = %v", values)
+	}
+}
+
+func TestPublisher_BoundsOneFlushByItems(t *testing.T) {
+	e := newEnv(t)
+	e.push(t, record(keyA))
+	for i := range 30 {
+		e.push(t, points(keyA, fmt.Sprint(i)))
+	}
+	publish.SetLimits(e.p, 10, 10, time.Hour)
+	st, err := e.p.Flush(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.Limited || st.Waiting {
+		t.Fatalf("stats = %+v, want Limited", st)
+	}
+	if e.q.Len() != 31-10 {
+		t.Fatalf("Len = %d, want 21: one flush takes at most 10 items", e.q.Len())
+	}
+	flushes := 1
+	for e.q.Len() > 0 {
+		st, err = e.p.Flush(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		flushes++
+		if flushes > 10 {
+			t.Fatal("the flushes do not drain the queue")
+		}
+	}
+	if st.Limited {
+		t.Errorf("the last flush emptied the queue: %+v", st)
+	}
+	var want []string
+	for i := range 30 {
+		want = append(want, fmt.Sprint(i))
+	}
+	got := values(e.srv.EntityMetrics(e.idOf(t, keyA))[catalog.AttrValue])
+	if !slices.Equal(got, want) {
+		t.Fatalf("values = %v, want all points in order", got)
+	}
+}
+
+func TestPublisher_BoundsOneFlushByTime(t *testing.T) {
+	e := newEnv(t)
+	e.push(t, record(keyA))
+	for i := range 5 {
+		e.push(t, queue.Item{Kind: queue.KindState, Template: tplEntity, Key: keyA, At: t0.Add(time.Duration(i) * time.Second),
+			Attrs: map[string]string{catalog.AttrState: fmt.Sprint(i)}})
+	}
+	// One item for each step, and a time limit that is over after the first step.
+	publish.SetLimits(e.p, 1, 1000, time.Nanosecond)
+	st, err := e.p.Flush(context.Background())
+	if err != nil || !st.Limited || e.q.Len() != 5 {
+		t.Fatalf("stats = %+v, err = %v, Len = %d: a flush ends when its time is over", st, err, e.q.Len())
+	}
+}
+
+func TestPublisher_AFlushThatEmptiesTheQueueIsNotLimited(t *testing.T) {
+	e := newEnv(t)
+	e.push(t, record(keyA), points(keyA, "1"))
+	publish.SetLimits(e.p, 10, 2, time.Hour)
+	st, err := e.p.Flush(context.Background())
+	if err != nil || st.Limited || e.q.Len() != 0 {
+		t.Fatalf("stats = %+v, err = %v, Len = %d", st, err, e.q.Len())
+	}
+}
+
+func TestPublisher_ReportsAWaitingQueueAndCountsTheStalledFlushes(t *testing.T) {
+	e := newEnv(t)
+	now := t0
+	publish.SetClock(e.p, func() time.Time { return now })
+	stuck := points("site:deleted", "1")
+	stuck.Label = "sensor.deleted"
+	e.push(t, stuck, record(keyA))
+
+	for want := 1; want <= 3; want++ {
+		st, err := e.p.Flush(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !st.Waiting || st.Stalled != want || st.StalledAt != "sensor.deleted" {
+			t.Fatalf("flush %d: stats = %+v", want, st)
+		}
+	}
+	// When the wait limit is over, the item goes and the count starts again.
+	now = now.Add(publish.MissingRecordWait + time.Second)
+	st, err := e.p.Flush(context.Background())
+	if err != nil || st.Waiting || st.Stalled != 0 || st.Dropped != 1 {
+		t.Fatalf("after the wait limit: stats = %+v, err = %v", st, err)
+	}
+}
+
+func TestPublisher_ADeletedRecordIsAStalledFlushNotAHealthyOne(t *testing.T) {
+	e := newEnv(t)
+	e.push(t, record(keyA))
+	if _, err := e.p.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	e.srv.DeleteEntity(e.idOf(t, keyA))
+	e.push(t, points(keyA, "1"))
+	st, err := e.p.Flush(context.Background()) // the 404 path
+	if err != nil || !st.Waiting || st.Stalled != 1 {
+		t.Fatalf("stats = %+v, err = %v: the 404 path must not look like a full success", st, err)
+	}
+}
+
+func TestPublisher_CountsRepeated409AsAStall(t *testing.T) {
+	e := newEnv(t)
+	head := record(keyA)
+	head.Label = "sensor.a"
+	e.push(t, head)
+	e.srv.FailNext(omnitest.Fault{Method: "POST", PathPrefix: "/entities/batch", Status: 409, Times: 3})
+	for want := 1; want <= 3; want++ {
+		st, err := e.p.Flush(context.Background())
+		if err == nil || st.Stalled != want || st.StalledAt != "sensor.a" {
+			t.Fatalf("flush %d: stats = %+v, err = %v", want, st, err)
+		}
+	}
+	st, err := e.p.Flush(context.Background())
+	if err != nil || st.Stalled != 0 || e.q.Len() != 0 {
+		t.Fatalf("after the fault: stats = %+v, err = %v", st, err)
+	}
+}
+
+// A lost network or a busy server is an outage. It is not a stall of one item.
+func TestPublisher_AnOutageIsNotAStall(t *testing.T) {
+	e := newEnv(t)
+	e.push(t, record(keyA))
+	e.srv.FailNext(omnitest.Fault{Method: "POST", PathPrefix: "/entities/batch", Status: 503, Times: 3})
+	for range 3 {
+		st, err := e.p.Flush(context.Background())
+		if err == nil || st.Stalled != 0 || st.Waiting {
+			t.Fatalf("stats = %+v, err = %v", st, err)
+		}
 	}
 }

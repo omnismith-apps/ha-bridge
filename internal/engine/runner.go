@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -15,6 +16,11 @@ import (
 type HassClient interface {
 	Run(ctx context.Context, out chan<- hass.Event) error
 	Snapshot(ctx context.Context) (hass.Snapshot, error)
+}
+
+// Flusher sends the queue to Omnismith. *publish.Publisher satisfies it.
+type Flusher interface {
+	Flush(ctx context.Context) (publish.Stats, error)
 }
 
 // Timing holds the timers of the runner that are not options of the add-on.
@@ -34,6 +40,8 @@ type Timing struct {
 	Pause time.Duration
 	// SyncRetry is the wait after a sync that failed. Default 30 seconds.
 	SyncRetry time.Duration
+	// FlushMore is the wait before the next flush when a flush ended at its limit and the queue holds more. Default 1 second.
+	FlushMore time.Duration
 }
 
 func (t Timing) withDefaults() Timing {
@@ -49,6 +57,7 @@ func (t Timing) withDefaults() Timing {
 	def(&t.FlushAfterSync, 2*time.Second)
 	def(&t.Pause, 15*time.Minute)
 	def(&t.SyncRetry, 30*time.Second)
+	def(&t.FlushMore, time.Second)
 	return t
 }
 
@@ -56,7 +65,7 @@ func (t Timing) withDefaults() Timing {
 type RunnerOptions struct {
 	Engine    *Engine
 	Client    HassClient
-	Publisher *publish.Publisher
+	Publisher Flusher
 	Queue     *queue.Queue
 	// SampleInterval is the time between two samples of the numeric values.
 	SampleInterval time.Duration
@@ -74,6 +83,8 @@ const (
 	// shutdownFlush limits the last flush when the runner stops.
 	shutdownFlush = 10 * time.Second
 	maxErrorText  = 200
+	// stallReportAfter is the number of flushes at the same item after which the runner reports a stall.
+	stallReportAfter = 3
 )
 
 type runner struct {
@@ -175,9 +186,13 @@ func (r *runner) run(ctx context.Context) error {
 				r.o.Engine.CheckUnavailable(time.Now())
 			}
 		case <-flushTick.C:
-			r.flush(ctx)
+			if r.flush(ctx) {
+				flushSoon.Reset(r.timing.FlushMore)
+			}
 		case <-flushSoon.C:
-			r.flush(ctx)
+			if r.flush(ctx) {
+				flushSoon.Reset(r.timing.FlushMore)
+			}
 		case <-heartbeat.C:
 			r.heartbeat()
 		}
@@ -205,33 +220,55 @@ func (r *runner) sync(ctx context.Context) bool {
 	return true
 }
 
-// flush drains the queue, unless a quota pause is on.
-func (r *runner) flush(ctx context.Context) {
+// flush drains the queue, unless a quota pause is on. It tells whether the
+// queue holds more and the next flush must come soon.
+func (r *runner) flush(ctx context.Context) (more bool) {
 	now := time.Now()
 	if now.Before(r.pausedUntil) {
-		return
+		return false
 	}
 	stats, err := r.o.Publisher.Flush(ctx)
 	if ctx.Err() != nil {
-		return
+		return false
 	}
 	switch {
 	case stats.Paused:
 		r.pausedUntil = now.Add(r.timing.Pause)
 		r.lastFlushOK = false
+		if err == nil {
+			err = errors.New("the quota of Omnismith refused the writes")
+		}
 		r.recordError("quota: " + err.Error())
 		r.logProblem("Omnismith refused writes because of a quota: the writes wait in the queue", err, "pause", r.timing.Pause)
 	case err != nil:
 		r.lastFlushOK = false
-		r.recordError("flush: " + err.Error())
+		r.recordError(r.problemText(stats, "flush: "+err.Error()))
 		r.logProblem("cannot send the queue to Omnismith: the writes wait in the queue", err, "queue", r.o.Queue.Len())
+	case stats.Waiting:
+		// The flush ended at an item that must wait. Omnismith is there, but the queue does not move.
+		r.lastFlushOK = false
+		if text := r.problemText(stats, ""); text != "" {
+			r.recordError(text)
+			r.logProblem("the queue does not move: the writes wait in the queue", errors.New(text), "queue", r.o.Queue.Len())
+		}
 	default:
 		if !r.lastFlushOK && r.lastLogged != "" {
 			r.log.Info("the queue goes to Omnismith again", "sent", stats.Sent, "dropped", stats.Dropped)
 			r.lastLogged = ""
 		}
 		r.lastFlushOK = true
+		return stats.Limited
 	}
+	return false
+}
+
+// problemText tells about a stall when the flushes end at the same item
+// again and again. Otherwise it returns the fallback.
+func (r *runner) problemText(stats publish.Stats, fallback string) string {
+	if stats.Stalled >= stallReportAfter {
+		return fmt.Sprintf("queue stalled at %s for %d flushes", stats.StalledAt, stats.Stalled)
+	}
+	return fallback
 }
 
 // logProblem logs a failed flush. A problem that does not change is logged once in a while.

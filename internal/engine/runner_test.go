@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -35,6 +36,9 @@ type system struct {
 	q    *queue.Queue
 	ids  publish.IDs
 	snap hass.Snapshot
+
+	// flusher replaces the publisher when it is set.
+	flusher engine.Flusher
 
 	// outage makes every request to Omnismith fail with a 503, without a network round trip.
 	outage atomic.Bool
@@ -65,7 +69,7 @@ func fastTiming() engine.Timing {
 	return engine.Timing{
 		Resend: 40 * time.Millisecond, Unavailable: 10 * time.Millisecond, Heartbeat: 30 * time.Millisecond,
 		Debounce: 10 * time.Millisecond, FlushAfterSync: 5 * time.Millisecond, Pause: 300 * time.Millisecond,
-		SyncRetry: 20 * time.Millisecond,
+		SyncRetry: 20 * time.Millisecond, FlushMore: 5 * time.Millisecond,
 	}
 }
 
@@ -113,9 +117,13 @@ func (s *system) startWith(haURL, token string, rules selection.Rules) {
 	client := hass.Dial(ctx, haURL, token, quiet())
 	eng := engine.New(engine.Options{SiteID: siteID, AddonVersion: "0.1.0", Rules: rules, Queue: s.q, IDs: s.ids, Reader: s.c, Log: quiet()})
 	s.done = make(chan error, 1)
+	var flusher engine.Flusher = publish.New(s.q, s.c, s.ids, quiet())
+	if s.flusher != nil {
+		flusher = s.flusher
+	}
 	go func() {
 		s.done <- engine.Run(ctx, engine.RunnerOptions{
-			Engine: eng, Client: client, Publisher: publish.New(s.q, s.c, s.ids, quiet()), Queue: s.q,
+			Engine: eng, Client: client, Publisher: flusher, Queue: s.q,
 			SampleInterval: 25 * time.Millisecond, FlushInterval: 15 * time.Millisecond, Timing: fastTiming(), Log: quiet(),
 		})
 	}()
@@ -351,4 +359,105 @@ func TestRunner_QueueSurvivesARestartOfTheAddon(t *testing.T) {
 		t.Fatal("nothing waited")
 	}
 	_ = s2.stop()
+}
+
+// stubFlusher is a publisher that a test controls. It drains nothing.
+type stubFlusher struct {
+	mu    sync.Mutex
+	calls []time.Time
+	fn    func(call int) (publish.Stats, error)
+}
+
+func (f *stubFlusher) Flush(context.Context) (publish.Stats, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, time.Now())
+	n := len(f.calls)
+	f.mu.Unlock()
+	return f.fn(n)
+}
+
+func (f *stubFlusher) times() []time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]time.Time(nil), f.calls...)
+}
+
+func TestRunner_FlushesAgainSoonWhileTheQueueHoldsMore(t *testing.T) {
+	s := newSystem(t, "")
+	f := &stubFlusher{fn: func(call int) (publish.Stats, error) { return publish.Stats{Sent: 1, Limited: call < 6}, nil }}
+	s.flusher = f
+	// The flush interval is long, so only the "more" timer can make the second call.
+	s.start(s.ha.URL, haToken)
+	s.waitFor("six flushes", func() bool { return len(f.times()) >= 6 })
+	calls := f.times()
+	if gap := calls[5].Sub(calls[0]); gap > 2*time.Second {
+		t.Errorf("six flushes took %v", gap)
+	}
+	_ = s.stop()
+}
+
+func TestRunner_APauseWithoutAnErrorDoesNotStopTheRunner(t *testing.T) {
+	s := newSystem(t, "")
+	f := &stubFlusher{fn: func(call int) (publish.Stats, error) {
+		if call == 1 {
+			return publish.Stats{Paused: true}, nil // no error, although the publisher always gives one
+		}
+		return publish.Stats{}, nil
+	}}
+	s.flusher = f
+	s.start(s.ha.URL, haToken)
+	s.waitFor("the first flush", func() bool { return len(f.times()) >= 1 })
+	s.waitFor("the flush after the pause", func() bool { return len(f.times()) >= 2 })
+	calls := f.times()
+	if gap := calls[1].Sub(calls[0]); gap < 250*time.Millisecond {
+		t.Errorf("the second flush came after %v: the pause is 300 ms", gap)
+	}
+	if err := s.stop(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRunner_ReportsAStalledQueueAndKeepsHeartbeatsBack(t *testing.T) {
+	s := newSystem(t, "")
+	heartbeats := func() int {
+		items, _ := s.q.Peek(100000)
+		var n int
+		for _, it := range items {
+			if it.Kind == queue.KindState && it.Template == catalog.TemplateSite && it.Attrs[catalog.AttrLastSeenAt] != "" {
+				n++
+			}
+		}
+		return n
+	}
+	var mu sync.Mutex
+	seen := map[int]int{} // flush number: heartbeats in the queue when the flush starts
+	f := &stubFlusher{fn: func(call int) (publish.Stats, error) {
+		mu.Lock()
+		seen[call] = heartbeats()
+		mu.Unlock()
+		if call <= 3 {
+			return publish.Stats{Waiting: true, Stalled: call, StalledAt: "sensor.stuck"}, nil
+		}
+		return publish.Stats{}, nil
+	}}
+	s.flusher = f
+	s.start(s.ha.URL, haToken)
+	s.waitFor("a heartbeat", func() bool { return heartbeats() > 0 })
+	s.waitFor("the stall in the last error", func() bool {
+		items, _ := s.q.Peek(100000)
+		for _, it := range items {
+			if v := it.Attrs[catalog.AttrLastError]; it.Template == catalog.TemplateSite && v != "" {
+				return strings.Contains(v, "queue stalled at sensor.stuck for 3 flushes")
+			}
+		}
+		return false
+	})
+	mu.Lock()
+	for call := 1; call <= 4; call++ {
+		if seen[call] != 0 {
+			t.Errorf("flush %d started with %d heartbeats in the queue: a stalled flush must keep the heartbeat back", call, seen[call])
+		}
+	}
+	mu.Unlock()
+	_ = s.stop()
 }
