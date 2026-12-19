@@ -782,6 +782,34 @@ func TestEngine_AStateWithoutAValueQueuesTheHeldValue(t *testing.T) {
 	}
 }
 
+// Rule 1: at sync, a value that differs from the last point is a point, even inside the gap.
+func TestEngine_SyncWritesAChangedValueInsideTheGap(t *testing.T) {
+	en := newEnv(t, selection.Rules{})
+	snap := snapshot(t)
+	en.sync(snap, t0) // the points of the sync have the time t0, and the gap ends at +10s
+	en.drain()
+	key := entityKey(t, snap, kitchenTemp)
+	en.emit(&snap, kitchenTemp, "21.7", t0.Add(2*time.Second), t0.Add(2*time.Second)) // held
+	if items := en.drain(); len(items) != 0 {
+		t.Fatalf("a change inside the gap queued %+v", items)
+	}
+
+	// The connection to Home Assistant came back. The value changed at +3s, inside the gap.
+	setState(&snap, kitchenTemp, "22.5", t0.Add(3*time.Second))
+	en.sync(snap, t0.Add(5*time.Second))
+	wantPoints(t, points(en.drain(), key), []string{"22.5"}, []time.Time{t0.Add(3 * time.Second)})
+	en.e.EmitHeld(t0.Add(time.Minute))
+	if items := en.drain(); len(items) != 0 {
+		t.Fatalf("the sync did not drop the held value: %+v", items)
+	}
+
+	// Another value, with a change time that is before the last point (+3s). The points of one entity keep
+	// their order, so the point gets the time of the last point plus 1 microsecond and not its own time.
+	setState(&snap, kitchenTemp, "23.5", t0.Add(time.Second))
+	en.sync(snap, t0.Add(6*time.Second))
+	wantPoints(t, points(en.drain(), key), []string{"23.5"}, []time.Time{t0.Add(3*time.Second + time.Microsecond)})
+}
+
 func TestEngine_NumericBackFromUnavailableIsAPoint(t *testing.T) {
 	en := newEnv(t, selection.Rules{})
 	snap := snapshot(t)
