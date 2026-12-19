@@ -730,6 +730,31 @@ func TestEngine_NumericPointTimesNeverGoBack(t *testing.T) {
 	})
 }
 
+// A state without a value must not drop a held change: the entity had this value before the break.
+func TestEngine_AStateWithoutAValueQueuesTheHeldValue(t *testing.T) {
+	for _, state := range []string{"unavailable", "unknown", "12,5"} {
+		t.Run(state, func(t *testing.T) {
+			en := newEnv(t, selection.Rules{})
+			snap := snapshot(t)
+			en.sync(snap, t0)
+			en.drain()
+			key := entityKey(t, snap, kitchenTemp)
+			en.emit(&snap, kitchenTemp, "21.6", t0.Add(20*time.Second), t0.Add(20*time.Second))
+			en.drain()
+			en.emit(&snap, kitchenTemp, "21.8", t0.Add(25*time.Second), t0.Add(25*time.Second)) // held
+			if got := points(en.drain(), key); len(got) != 0 {
+				t.Fatalf("the change inside the gap queued %+v", got)
+			}
+			en.emit(&snap, kitchenTemp, state, t0.Add(27*time.Second), t0.Add(27*time.Second))
+			wantPoints(t, points(en.drain(), key), []string{"21.8"}, []time.Time{t0.Add(25 * time.Second)})
+			en.e.EmitHeld(t0.Add(time.Minute))
+			if items := en.drain(); len(items) != 0 {
+				t.Fatalf("the held value was queued twice: %+v", items)
+			}
+		})
+	}
+}
+
 func TestEngine_NumericBackFromUnavailableIsAPoint(t *testing.T) {
 	en := newEnv(t, selection.Rules{})
 	snap := snapshot(t)

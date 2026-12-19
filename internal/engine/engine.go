@@ -654,7 +654,7 @@ func (e *Engine) applyState(en *ent, st hass.State, now time.Time, atSync bool) 
 		}
 		en.hasValue, en.hasTarget = false, false
 		en.needPoint = true
-		en.forgetNumeric()
+		e.forgetNumeric(en)
 		return
 	}
 	en.since = time.Time{}
@@ -698,12 +698,12 @@ func (e *Engine) applyState(en *ent, st hass.State, now time.Time, atSync bool) 
 //   - A value that equals the last point is no change. It queues nothing and drops a held value.
 //   - A change at or after the end of the gap is a point. It drops a held value.
 //   - A change inside the gap is held. A later change replaces it. EmitHeld queues it.
-//   - A state without a valid number is no value. The next valid value is a change.
+//   - A state without a valid number is no value. It queues a held value first. The next valid value is a change.
 func (e *Engine) applyNumeric(en *ent, state string, at, now time.Time, atSync bool) {
 	v, ok := model.Numeric(state)
 	en.value, en.hasValue = v, ok
 	if !ok {
-		en.forgetNumeric()
+		e.forgetNumeric(en)
 		return
 	}
 	s := model.FormatValue(v)
@@ -724,8 +724,13 @@ func (e *Engine) applyNumeric(en *ent, state string, at, now time.Time, atSync b
 }
 
 // forgetNumeric makes the entity a numeric entity without a value: the next
-// valid value is a change. It keeps nextPointAt, so that a flapping entity does not break the gap.
-func (en *ent) forgetNumeric() {
+// valid value is a change. A held value is a real value from before the
+// break, so the engine queues it at its own time first. It keeps nextPointAt,
+// so that a flapping entity does not break the gap.
+func (e *Engine) forgetNumeric(en *ent) {
+	if en.held.ok {
+		e.emitNumeric(en, en.held.value, en.held.at)
+	}
 	en.lastPoint = ""
 	en.held = heldPoint{}
 }
