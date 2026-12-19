@@ -38,10 +38,21 @@ type Item struct {
 	Kind     Kind
 	Template string
 	Key      string
-	Attrs    map[string]string
-	Bools    map[string]bool
-	At       time.Time
-	Metrics  []Metric
+	// Label names the record in log lines. It can be empty.
+	Label   string `json:",omitempty"`
+	Attrs   map[string]string
+	Bools   map[string]bool
+	At      time.Time
+	Metrics []Metric
+}
+
+// Weight is the number of writes in the item: the number of points of a
+// metric item, or 1 for any other item. The count of dropped points uses it.
+func (it Item) Weight() int {
+	if it.Kind == KindMetric {
+		return max(1, len(it.Metrics))
+	}
+	return 1
 }
 
 var (
@@ -137,11 +148,12 @@ func (q *Queue) Push(it Item) error {
 	err := q.db.Update(func(tx *bolt.Tx) error {
 		items, metrics := tx.Bucket(bucketItems), tx.Bucket(bucketMetrics)
 		if n >= q.maxItems {
-			if err := evictOldest(items, metrics); err != nil {
+			weight, err := evictOldest(items, metrics)
+			if err != nil {
 				return err
 			}
 			n--
-			dropped++
+			dropped += uint64(weight) //nolint:gosec // the weight is 1 or more
 			if err := putUint64(tx.Bucket(bucketMeta), keyDropped, dropped); err != nil {
 				return err
 			}
@@ -173,20 +185,26 @@ func (q *Queue) Push(it Item) error {
 	return nil
 }
 
-// evictOldest removes the oldest metric item, or the oldest item when there is no metric item.
-func evictOldest(items, metrics *bolt.Bucket) error {
+// evictOldest removes the oldest metric item, or the oldest item when there
+// is no metric item. It returns the weight of the removed item.
+func evictOldest(items, metrics *bolt.Bucket) (int, error) {
 	key, _ := metrics.Cursor().First()
 	if key == nil {
 		key, _ = items.Cursor().First()
 	}
 	if key == nil {
-		return nil
+		return 0, nil
 	}
 	key = append([]byte(nil), key...)
-	if err := metrics.Delete(key); err != nil {
-		return err
+	weight := 1
+	var old Item
+	if err := json.Unmarshal(items.Get(key), &old); err == nil {
+		weight = old.Weight()
 	}
-	return items.Delete(key)
+	if err := metrics.Delete(key); err != nil {
+		return 0, err
+	}
+	return weight, items.Delete(key)
 }
 
 // Peek returns up to n items, oldest first. It does not remove them.

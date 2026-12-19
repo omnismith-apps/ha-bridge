@@ -277,3 +277,34 @@ func TestQueue_ConcurrentPushKeepsEveryItem(t *testing.T) {
 		seen[it.Seq] = true
 	}
 }
+
+// The count of dropped points counts points. An item can hold more than one point.
+func TestQueue_DropCountUsesThePointsOfAnItem(t *testing.T) {
+	q := open(t, filepath.Join(t.TempDir(), "q.db"), 1)
+	at := time.Now()
+	two := queue.Item{Kind: queue.KindMetric, Template: "ha_entity", Key: "x", Metrics: []queue.Metric{
+		{Slug: "ha_value", Value: "1", At: at}, {Slug: "ha_target_value", Value: "2", At: at},
+	}}
+	if two.Weight() != 2 || record("r").Weight() != 1 || (queue.Item{Kind: queue.KindMetric}).Weight() != 1 {
+		t.Fatal("unexpected weights")
+	}
+	_ = q.Push(two)
+	_ = q.Push(record("r"))
+	if q.Dropped() != 2 {
+		t.Fatalf("Dropped = %d, want 2", q.Dropped())
+	}
+}
+
+func TestQueue_LabelSurvivesReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "q.db")
+	q, _ := queue.Open(path, 10)
+	it := record("a")
+	it.Label = "sensor.kitchen_temperature"
+	_ = q.Push(it)
+	_ = q.Close()
+	q = open(t, path, 10)
+	got, _ := q.Peek(1)
+	if len(got) != 1 || got[0].Label != "sensor.kitchen_temperature" {
+		t.Fatalf("items = %+v", got)
+	}
+}
