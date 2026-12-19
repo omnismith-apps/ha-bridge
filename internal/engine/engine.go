@@ -117,6 +117,7 @@ type ent struct {
 	// The throttle of a numeric entity. The engine keeps it in memory only.
 	lastPoint        string    // the formatted value of the last point that the engine queued. Empty means no point yet.
 	nextPointAt      time.Time // the earliest change time for the next leading point
+	lastPointAt      time.Time // the time of the last point that the engine queued
 	held             heldPoint // the last change that came inside the gap
 	pointSinceSample bool      // the engine queued a point after the previous Sample
 }
@@ -729,8 +730,20 @@ func (en *ent) forgetNumeric() {
 	en.held = heldPoint{}
 }
 
+// pointTime gives the time for a new point of a numeric entity. The points of
+// one entity never go back in time: a time that is not after the last point
+// becomes the time of the last point plus 1 microsecond. It stores the result.
+func (en *ent) pointTime(at time.Time) time.Time {
+	if floor := en.lastPointAt.Add(time.Microsecond); at.Before(floor) {
+		at = floor
+	}
+	en.lastPointAt = at
+	return at
+}
+
 // emitNumeric queues a point of a numeric entity and starts a new gap after the time of the point.
 func (e *Engine) emitNumeric(en *ent, value string, at time.Time) {
+	at = en.pointTime(at)
 	e.emitMetric(catalog.TemplateEntity, en.key, en.entityID, queue.Metric{Slug: catalog.AttrValue, Value: value, At: at})
 	en.lastPoint = value
 	en.pointSinceSample = true
@@ -777,7 +790,7 @@ func (e *Engine) Sample(now time.Time) {
 		case en.kind == model.KindNumeric:
 			if en.hasValue && !en.pointSinceSample && !en.held.ok {
 				s := model.FormatValue(en.value)
-				e.emitMetric(catalog.TemplateEntity, en.key, en.entityID, queue.Metric{Slug: catalog.AttrValue, Value: s, At: now})
+				e.emitMetric(catalog.TemplateEntity, en.key, en.entityID, queue.Metric{Slug: catalog.AttrValue, Value: s, At: en.pointTime(now)})
 				en.lastPoint = s
 			}
 			en.pointSinceSample = false

@@ -687,6 +687,49 @@ func TestEngine_SampleSkipsAValueThatWaitsInTheGap(t *testing.T) {
 	wantPoints(t, points(en.drain(), key), []string{"21.7"}, []time.Time{t0.Add(13 * time.Minute)})
 }
 
+// The points of one numeric entity never go back in time. A point that would come before the previous
+// point of the entity gets the time of the previous point plus 1 microsecond.
+func TestEngine_NumericPointTimesNeverGoBack(t *testing.T) {
+	const micro = time.Microsecond
+	t.Run("a change after a keepalive", func(t *testing.T) {
+		en := newEnv(t, selection.Rules{})
+		snap := snapshot(t)
+		en.sync(snap, t0)
+		en.e.Sample(t0.Add(5 * time.Minute)) // the sync point counts: no repeat
+		en.drain()
+		key := entityKey(t, snap, kitchenTemp)
+		sampleAt := t0.Add(10 * time.Minute)
+		en.e.Sample(sampleAt)
+		wantPoints(t, points(en.drain(), key), []string{"21.5"}, []time.Time{sampleAt})
+		// The change has a time that is 5 seconds before the keepalive.
+		en.emit(&snap, kitchenTemp, "21.9", sampleAt.Add(-5*time.Second), sampleAt.Add(time.Second))
+		wantPoints(t, points(en.drain(), key), []string{"21.9"}, []time.Time{sampleAt.Add(micro)})
+	})
+	t.Run("a held value that is older than the last point", func(t *testing.T) {
+		en := newEnv(t, selection.Rules{})
+		snap := snapshot(t)
+		en.sync(snap, t0)
+		en.drain()
+		key := entityKey(t, snap, kitchenTemp)
+		en.emit(&snap, kitchenTemp, "21.6", t0.Add(30*time.Second), t0.Add(30*time.Second))
+		en.drain()
+		// An event with an older time arrives later. It is inside the gap, so the engine holds it.
+		en.emit(&snap, kitchenTemp, "21.7", t0.Add(25*time.Second), t0.Add(31*time.Second))
+		en.e.EmitHeld(t0.Add(45 * time.Second))
+		wantPoints(t, points(en.drain(), key), []string{"21.7"}, []time.Time{t0.Add(30*time.Second + micro)})
+	})
+	t.Run("a value at sync that is older than the last point", func(t *testing.T) {
+		en := newEnv(t, selection.Rules{})
+		snap := snapshot(t)
+		en.sync(snap, t0)
+		en.drain()
+		key := entityKey(t, snap, kitchenTemp)
+		setState(&snap, kitchenTemp, "22.5", t0.Add(-time.Second))
+		en.sync(snap, t0.Add(5*time.Second))
+		wantPoints(t, points(en.drain(), key), []string{"22.5"}, []time.Time{t0.Add(micro)})
+	})
+}
+
 func TestEngine_NumericBackFromUnavailableIsAPoint(t *testing.T) {
 	en := newEnv(t, selection.Rules{})
 	snap := snapshot(t)
