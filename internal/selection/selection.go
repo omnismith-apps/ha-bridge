@@ -3,13 +3,11 @@ package selection
 
 import (
 	"fmt"
-	"math"
 	"path"
 	"slices"
-	"strconv"
-	"strings"
 
 	"github.com/omnismith-apps/ha-bridge/internal/hass"
+	"github.com/omnismith-apps/ha-bridge/internal/model"
 )
 
 // Rules are the patterns of the user. A pattern is a glob on the entity id.
@@ -49,7 +47,7 @@ func Selected(r Rules, entry *hass.EntityEntry, st hass.State) bool {
 	if id == "" && entry != nil {
 		id = entry.EntityID
 	}
-	domain, _, _ := strings.Cut(id, ".")
+	domain := model.Domain(id)
 	if slices.Contains(neverDomains, domain) {
 		return false
 	}
@@ -79,13 +77,8 @@ func inDefaultSet(domain string, entry *hass.EntityEntry, st hass.State) bool {
 	if class, _ := st.Attributes["device_class"].(string); class == "enum" {
 		return true
 	}
-	return isNumber(st.State)
-}
-
-// isNumber tells whether a state is a finite number.
-func isNumber(s string) bool {
-	f, err := strconv.ParseFloat(s, 64)
-	return err == nil && !math.IsNaN(f) && !math.IsInf(f, 0)
+	_, ok := model.Numeric(st.State)
+	return ok
 }
 
 func matchAny(patterns []string, id string) bool {
