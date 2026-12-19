@@ -20,7 +20,7 @@ Home Assistant runs your home locally. Omnismith keeps the history, shows it fro
 1. ha-bridge connects to Home Assistant through the Supervisor and reads the areas, devices, entities and their states.
 2. It selects the entities to send: by default, sensors, binary sensors, switches, climate and similar domains. You can add or remove entities with patterns.
 3. It creates the missing records in Omnismith and then follows state changes in real time.
-4. It writes numeric values when they change (no more than one point each 10 seconds by default) and on/off changes as they happen.
+4. It writes numeric values when they change (about one point each 10 seconds by default for a value that changes all the time) and on/off changes as they happen.
 5. Every write goes through a queue on disk. A restart or an internet outage loses no data while the queue has room.
 
 In Omnismith you then build dashboards, share the project with your team or clients, and add alerts such as "a temperature is above its limit" or "the site sent no data for 30 minutes".

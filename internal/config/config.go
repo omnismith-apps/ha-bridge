@@ -35,7 +35,7 @@ const (
 	MaxSampleInterval     = time.Hour
 	MinFlushInterval      = 10 * time.Second
 	MaxFlushInterval      = 10 * time.Minute
-	// DefaultMinPointGap is the least time between two points of one numeric value.
+	// DefaultMinPointGap is the time that the add-on waits between two points of one numeric value.
 	DefaultMinPointGap = 10 * time.Second
 	MinMinPointGap     = 0 * time.Second
 	MaxMinPointGap     = 10 * time.Minute
@@ -77,7 +77,7 @@ type Config struct {
 	SiteName                      string
 	Include, Exclude              []string
 	SampleInterval, FlushInterval time.Duration
-	MinPointGap                   time.Duration // the least time between two points of one numeric value. Zero writes each change.
+	MinPointGap                   time.Duration // the time that the add-on waits between two points of one numeric value. Zero writes each change.
 	LogLevel                      slog.Level
 	DataDir                       string
 }

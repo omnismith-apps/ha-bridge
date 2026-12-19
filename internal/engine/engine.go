@@ -55,7 +55,8 @@ type Options struct {
 	// Memory keeps what the engine knows about the records, so that a restart needs no read of Omnismith.
 	// It can be nil. Then the engine reads each record after a restart.
 	Memory queue.Memory
-	// MinPointGap is the least time between two points of one numeric value. Zero writes each change.
+	// MinPointGap is the time that the engine waits between two points of one numeric value.
+	// A burst of changes gives about one point for each gap. Zero writes each change.
 	MinPointGap time.Duration
 	Log         *slog.Logger
 }
@@ -692,7 +693,8 @@ func (e *Engine) applyState(en *ent, st hass.State, now time.Time, atSync bool) 
 }
 
 // applyNumeric handles a new state of a numeric entity. The engine writes a
-// point for each change, but not more than one point for each gap:
+// point for each change. A burst of changes gives about one point for each
+// gap, and at most two points in one gap (a leading point and a held point):
 //
 //   - At sync, a value that differs from the last point is a point. The gap does not apply.
 //   - A value that equals the last point is no change. It queues nothing and drops a held value.

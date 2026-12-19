@@ -12,7 +12,7 @@ The add-on creates three templates in your project. Each template has a name tha
 
 It writes the data in these ways:
 
-- A numeric value (a temperature, for example) becomes a metric series. The add-on writes one point for each change, at the time of the change. It writes no more than one point for each `min_point_gap` and keeps the last value of a short burst. When the value does not change, the add-on repeats it once for each `sample_interval`.
+- A numeric value (a temperature, for example) becomes a metric series. The add-on writes a point for each change, at the time of the change. A short burst of changes gives about one point for each `min_point_gap`, and at most two points in one gap. The add-on keeps the last value of the burst. When the value does not change, the add-on repeats it once for each `sample_interval`.
 - An on/off value (a switch or a motion sensor, for example) becomes a metric series of 0 and 1. The add-on writes one point for each change. It also repeats the current value each hour.
 - A state with text (the mode of a thermostat, for example) becomes a value of the record. The add-on writes it when it changes.
 - An entity that stays unavailable for 5 minutes or more gets the value "available = false". The value goes back to true when the entity comes back.
@@ -41,7 +41,7 @@ At start the add-on writes one line to the log with the number of selected entit
 - `include`: the list of patterns to add to the default selection.
 - `exclude`: the list of patterns to remove from the selection.
 - `sample_interval`: the time in seconds between two repeats of a numeric value that does not change. From 60 to 3600. The default is 300.
-- `min_point_gap`: the least time in seconds between two points of one numeric value. From 0 to 600. 0 writes each change. The default is 10.
+- `min_point_gap`: the time in seconds that the add-on waits between two points of one numeric value. A short burst of changes gives about one point for each gap. From 0 to 600. 0 writes each change. The default is 10.
 - `flush_interval`: the time in seconds between two sends to Omnismith. From 10 to 600. The default is 60.
 - `log_level`: one of `debug`, `info`, `warning` and `error`. The default is `info`.
 
