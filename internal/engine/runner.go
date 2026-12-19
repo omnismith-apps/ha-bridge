@@ -328,8 +328,12 @@ func (r *runner) recordError(msg string) {
 	r.lastErr = fmt.Sprintf("%s %s", r.errAt.UTC().Format(time.RFC3339), msg)
 }
 
-// shutdown makes one last flush, so that a restart does not leave writes in the queue that the network could take now.
+// shutdown queues the held numeric values and makes one last flush, so that a restart does not leave writes in the queue
+// that the network could take now. A held value lives in memory only, so the runner queues it first, even when it does not flush.
 func (r *runner) shutdown() {
+	if r.synced {
+		r.o.Engine.EmitAllHeld()
+	}
 	if time.Now().Before(r.pausedUntil) || !r.ready() {
 		return
 	}

@@ -322,6 +322,42 @@ func TestRunner_FlushTickSendsTheHeldValue(t *testing.T) {
 	_ = s.stop()
 }
 
+// queuedPoints returns the value points of a record that wait in the queue.
+func queuedPoints(t *testing.T, q *queue.Queue, key string) []queue.Metric {
+	t.Helper()
+	items, err := q.Peek(1_000_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return points(items, key)
+}
+
+// A value that waits in the gap is only in memory. A stop must put it in the queue, which is on disk.
+func TestRunner_StopQueuesTheHeldValue(t *testing.T) {
+	s := newSystem(t, "")
+	s.sample = time.Hour
+	s.gap = time.Minute
+	// The runner sends nothing, so the queue shows what the engine wrote. The stop must queue the value before it checks the gate.
+	s.ready = func() bool { return false }
+	s.start(s.ha.URL, haToken)
+	kitchenKey := entityKey(t, s.snap, "sensor.kitchen_temperature")
+	s.waitFor("the first point in the queue", func() bool { return len(queuedPoints(t, s.q, kitchenKey)) == 1 })
+
+	changed := time.Now().UTC().Truncate(time.Microsecond) // inside the gap of the sync point
+	s.ha.Change("sensor.kitchen_temperature", "22.5", changed)
+	time.Sleep(200 * time.Millisecond) // the runner reads the event and holds the value
+	if got := queuedPoints(t, s.q, kitchenKey); len(got) != 1 {
+		t.Fatalf("the change inside the gap reached the queue: %+v", got)
+	}
+	if err := s.stop(); err != nil {
+		t.Fatal(err)
+	}
+	got := queuedPoints(t, s.q, kitchenKey)
+	if len(got) != 2 || got[1].Value != "22.5" || !got[1].At.Equal(changed) {
+		t.Fatalf("points in the queue after the stop = %+v, want the held value 22.5 at %v", got, changed)
+	}
+}
+
 func TestRunner_ReadyLineGivesALowAndAHighEstimate(t *testing.T) {
 	s := newSystem(t, "")
 	logs := &syncBuffer{}

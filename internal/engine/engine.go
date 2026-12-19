@@ -783,6 +783,18 @@ func (e *Engine) EmitHeld(now time.Time) {
 	e.commitOrLog()
 }
 
+// EmitAllHeld queues the held value of each numeric entity at its own time.
+// It ignores the gap. The runner calls it when it stops: a held value lives in
+// memory only, and the queue is on disk.
+func (e *Engine) EmitAllHeld() {
+	for _, en := range e.order {
+		if en.held.ok {
+			e.emitNumeric(en, en.held.value, en.held.at)
+		}
+	}
+	e.commitOrLog()
+}
+
 // Sample is the keepalive of the numeric values. It queues the current value,
 // with the time of the sample, of each numeric entity that got no point since
 // the previous Sample. An entity that waits for the end of its gap gets no

@@ -730,6 +730,33 @@ func TestEngine_NumericPointTimesNeverGoBack(t *testing.T) {
 	})
 }
 
+func TestEngine_EmitAllHeldIgnoresTheGap(t *testing.T) {
+	en := newEnv(t, selection.Rules{})
+	snap := snapshot(t)
+	en.sync(snap, t0)
+	en.drain()
+	key := entityKey(t, snap, kitchenTemp)
+	humidity := entityKey(t, snap, "sensor.kitchen_humidity")
+	en.emit(&snap, kitchenTemp, "21.6", t0.Add(20*time.Second), t0.Add(20*time.Second))
+	en.emit(&snap, kitchenTemp, "21.8", t0.Add(25*time.Second), t0.Add(25*time.Second)) // held until +30s
+	en.emit(&snap, "sensor.kitchen_humidity", "50", t0.Add(26*time.Second), t0.Add(26*time.Second))
+	en.drain()
+	en.emit(&snap, "sensor.kitchen_humidity", "51", t0.Add(27*time.Second), t0.Add(27*time.Second)) // held
+	if items := en.drain(); len(items) != 0 {
+		t.Fatalf("a change inside the gap queued %+v", items)
+	}
+
+	en.e.EmitAllHeld() // the gap of the kitchen temperature is not over
+	items := en.drain()
+	wantPoints(t, points(items, key), []string{"21.8"}, []time.Time{t0.Add(25 * time.Second)})
+	wantPoints(t, points(items, humidity), []string{"51"}, []time.Time{t0.Add(27 * time.Second)})
+	en.e.EmitAllHeld()
+	en.e.EmitHeld(t0.Add(time.Minute))
+	if items := en.drain(); len(items) != 0 {
+		t.Fatalf("a held value was queued twice: %+v", items)
+	}
+}
+
 // A state without a value must not drop a held change: the entity had this value before the break.
 func TestEngine_AStateWithoutAValueQueuesTheHeldValue(t *testing.T) {
 	for _, state := range []string{"unavailable", "unknown", "12,5"} {
