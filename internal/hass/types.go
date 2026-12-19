@@ -12,6 +12,32 @@ type State struct {
 	LastUpdated time.Time      `json:"last_updated"`
 }
 
+// KeptAttributes are the attributes of a state that the client keeps. The
+// other code of ha-bridge reads only these: the package model (name, device
+// class, unit), the package selection (state class, device class) and the
+// climate values (current and target temperature). The client drops every
+// other attribute when a state enters the add-on. This keeps the memory small,
+// and it keeps data such as GPS coordinates out of the process. When the code
+// starts to read another attribute, add it here.
+var KeptAttributes = []string{
+	"friendly_name", "unit_of_measurement", "device_class", "state_class", "current_temperature", "temperature",
+}
+
+// trimState returns a copy of a state that has only the kept attributes.
+func trimState(st State) State {
+	var kept map[string]any
+	for _, k := range KeptAttributes {
+		if v, ok := st.Attributes[k]; ok {
+			if kept == nil {
+				kept = make(map[string]any, len(KeptAttributes))
+			}
+			kept[k] = v
+		}
+	}
+	st.Attributes = kept
+	return st
+}
+
 // Area is an entry of the area registry.
 type Area struct {
 	AreaID string `json:"area_id"`

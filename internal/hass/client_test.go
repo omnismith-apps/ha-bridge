@@ -5,12 +5,16 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/omnismith-apps/ha-bridge/internal/hass"
 	"github.com/omnismith-apps/ha-bridge/internal/hass/hasstest"
+	"github.com/omnismith-apps/ha-bridge/internal/model"
+	"github.com/omnismith-apps/ha-bridge/internal/selection"
 )
 
 const token = "test-token"
@@ -354,5 +358,112 @@ func TestClient_KeepsTryingWhenTheServerIsDown(t *testing.T) {
 	case err := <-errc:
 		t.Fatalf("Run stopped on a connection error: %v", err)
 	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+var noisyAttributes = map[string]any{
+	"friendly_name": "Kitchen Temperature", "unit_of_measurement": "°C", "device_class": "temperature", "state_class": "measurement",
+	"current_temperature": 21.5, "temperature": 22.0,
+	"latitude": 10.5, "longitude": 20.5, "gps_accuracy": 5, "entity_picture": "/local/a.png", "icon": "mdi:thermometer",
+	"options": []any{"a", "b"}, "supported_features": 17, "attribution": "Some long text that nothing reads",
+}
+
+func attributeNames(m map[string]any) []string {
+	var out []string
+	for k := range m {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// An event enters the buffer with the attributes that the code reads and no others.
+func TestClient_KeepsOnlyTheAttributesThatTheCodeReadsInEvents(t *testing.T) {
+	srv := newServer(t)
+	_, events, _ := start(t, srv.URL, token)
+	expect(t, events, hass.EventReconnected)
+	srv.UpdateSnapshot(func(sn *hass.Snapshot) {
+		for i := range sn.States {
+			if sn.States[i].EntityID == "sensor.kitchen_temperature" {
+				sn.States[i].Attributes = noisyAttributes
+			}
+		}
+	})
+	srv.Change("sensor.kitchen_temperature", "22.5", time.Time{})
+	ev := expect(t, events, hass.EventStateChanged)
+	want := []string{"current_temperature", "device_class", "friendly_name", "state_class", "temperature", "unit_of_measurement"}
+	if got := attributeNames(ev.State.New.Attributes); !slices.Equal(got, want) {
+		t.Errorf("new attributes = %v, want %v", got, want)
+	}
+	if got := attributeNames(ev.State.Old.Attributes); !slices.Equal(got, want) {
+		t.Errorf("old attributes = %v, want %v", got, want)
+	}
+	if ev.State.New.Attributes["friendly_name"] != "Kitchen Temperature" || ev.State.New.Attributes["current_temperature"] != 21.5 {
+		t.Errorf("values changed: %v", ev.State.New.Attributes)
+	}
+}
+
+func TestClient_KeepsOnlyTheAttributesThatTheCodeReadsInSnapshots(t *testing.T) {
+	srv := newServer(t)
+	c, events, _ := start(t, srv.URL, token)
+	expect(t, events, hass.EventReconnected)
+	srv.UpdateSnapshot(func(sn *hass.Snapshot) {
+		for i := range sn.States {
+			sn.States[i].Attributes = map[string]any{"latitude": 1.0, "longitude": 2.0, "friendly_name": sn.States[i].EntityID}
+		}
+	})
+	snap, err := c.Snapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, st := range snap.States {
+		if got := attributeNames(st.Attributes); !slices.Equal(got, []string{"friendly_name"}) {
+			t.Fatalf("%s: attributes = %v", st.EntityID, got)
+		}
+	}
+}
+
+// The trimmed states give the same selection and the same records as the full states.
+func TestClient_TrimmedStatesGiveTheSameSelectionAndRecords(t *testing.T) {
+	srv := newServer(t)
+	c, events, _ := start(t, srv.URL, token)
+	expect(t, events, hass.EventReconnected)
+	full := hasstest.LoadSnapshot(t, "../../testdata/snapshot.json")
+	for i := range full.States { // extra attributes that the code must not need
+		full.States[i].Attributes["entity_picture"] = "/local/a.png"
+		full.States[i].Attributes["supported_features"] = 3
+	}
+	srv.UpdateSnapshot(func(sn *hass.Snapshot) { sn.States = full.States })
+	trimmed, err := c.Snapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := selection.Rules{Include: []string{"update.*"}}
+	if got, want := selection.Select(rules, trimmed), selection.Select(rules, full); !slices.Equal(got, want) {
+		t.Fatalf("selection differs:\n got %v\nwant %v", got, want)
+	}
+	devices := map[string]hass.Device{}
+	for _, d := range full.Devices {
+		devices[d.ID] = d
+	}
+	areas := map[string]string{"kitchen": "Kitchen", "garage": "Garage"}
+	byID := map[string]*hass.EntityEntry{}
+	for i := range full.Entities {
+		byID[full.Entities[i].EntityID] = &full.Entities[i]
+	}
+	for i := range full.States {
+		a := model.EntityRecord("s", byID[full.States[i].EntityID], full.States[i], devices, areas)
+		b := model.EntityRecord("s", byID[trimmed.States[i].EntityID], trimmed.States[i], devices, areas)
+		if !reflect.DeepEqual(a, b) {
+			t.Errorf("record of %s differs:\n got %+v\nwant %+v", full.States[i].EntityID, b, a)
+		}
+		if model.KindOf(full.States[i].EntityID, full.States[i]) != model.KindOf(trimmed.States[i].EntityID, trimmed.States[i]) {
+			t.Errorf("kind of %s differs", full.States[i].EntityID)
+		}
+		c1, t1, ok1, ok2 := model.ClimateValues(full.States[i])
+		c2, t2, ok3, ok4 := model.ClimateValues(trimmed.States[i])
+		if c1 != c2 || t1 != t2 || ok1 != ok3 || ok2 != ok4 {
+			t.Errorf("climate values of %s differ", full.States[i].EntityID)
+		}
 	}
 }

@@ -229,6 +229,9 @@ func (c *Client) Snapshot(ctx context.Context) (Snapshot, error) {
 			return Snapshot{}, fmt.Errorf("%s: read the answer: %w", q.command, err)
 		}
 	}
+	for i := range s.States {
+		s.States[i] = trimState(s.States[i])
+	}
 	return s, nil
 }
 
@@ -431,6 +434,11 @@ func toEvent(m message) (Event, bool) {
 		}
 		if err := json.Unmarshal(m.Event.Data, &d); err != nil || d.EntityID == "" {
 			return Event{}, false
+		}
+		for _, st := range []*State{d.Old, d.New} {
+			if st != nil {
+				*st = trimState(*st)
+			}
 		}
 		return Event{Type: EventStateChanged, State: &StateChange{EntityID: d.EntityID, Old: d.Old, New: d.New}}, true
 	case "area_registry_updated", "device_registry_updated", "entity_registry_updated":

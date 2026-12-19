@@ -276,9 +276,9 @@ func TestEndToEnd_NoLocationDataEverSent(t *testing.T) {
 	s.waitFor("records", func() bool { return len(s.omni.Entities()) >= 19 })
 	now := time.Now().UTC()
 	s.ha.SetState(hass.State{EntityID: "device_tracker.phone_one", State: "not_home", LastChanged: now,
-		Attributes: map[string]any{"latitude": 11.1, "longitude": 22.2, "gps_accuracy": 10}})
+		Attributes: map[string]any{"latitude": 61.98765, "longitude": 22.34567, "gps_accuracy": 10}})
 	s.ha.SetState(hass.State{EntityID: "person.resident_one", State: "not_home", LastChanged: now})
-	s.ha.SetState(hass.State{EntityID: "zone.home", State: "1", LastChanged: now, Attributes: map[string]any{"latitude": 11.1, "longitude": 22.2}})
+	s.ha.SetState(hass.State{EntityID: "zone.home", State: "1", LastChanged: now, Attributes: map[string]any{"latitude": 61.98765, "longitude": 22.34567}})
 	s.ha.Change("switch.kitchen_pump", "off", now)
 	s.waitFor("the pump point", func() bool {
 		for _, o := range s.points(entityKey(t, s.snap, "switch.kitchen_pump")) {
@@ -298,7 +298,7 @@ func TestEndToEnd_NoLocationDataEverSent(t *testing.T) {
 	}
 	for _, r := range requests {
 		text := strings.ToLower(r.Path + " " + r.Body)
-		for _, bad := range []string{"latitude", "longitude", "gps", "person.", "device_tracker.", "zone.", "resident_one", "phone_one", "11.1", "22.2"} {
+		for _, bad := range []string{"latitude", "longitude", "gps", "person.", "device_tracker.", "zone.", "resident_one", "phone_one", "61.98765", "22.34567"} {
 			if strings.Contains(text, bad) {
 				t.Fatalf("a request contains %q: %s %s %s", bad, r.Method, r.Path, r.Body)
 			}
