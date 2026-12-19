@@ -2,7 +2,10 @@ module github.com/omnismith-apps/ha-bridge
 
 go 1.26
 
-require github.com/omnismith-apps/go-kit v0.1.1
+require (
+	github.com/coder/websocket v1.8.17
+	github.com/omnismith-apps/go-kit v0.1.1
+)
 
 require (
 	github.com/omnismith-sdk/go v1.0.20 // indirect

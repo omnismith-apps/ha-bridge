@@ -1,0 +1,508 @@
+{
+  "config": {
+    "location_name": "Test Home",
+    "time_zone": "UTC",
+    "version": "2026.8.3"
+  },
+  "areas": [
+    {
+      "area_id": "kitchen",
+      "name": "Kitchen"
+    },
+    {
+      "area_id": "garage",
+      "name": "Garage"
+    }
+  ],
+  "devices": [
+    {
+      "id": "dev_climate_node",
+      "name": "Climate Node",
+      "name_by_user": null,
+      "manufacturer": "Acme",
+      "model": "Climate Node 6",
+      "area_id": "garage"
+    },
+    {
+      "id": "dev_kitchen_sensor",
+      "name": "Kitchen Sensor",
+      "name_by_user": "Kitchen Climate",
+      "manufacturer": "Acme",
+      "model": "Sensor One",
+      "area_id": "kitchen"
+    },
+    {
+      "id": "dev_thermostat",
+      "name": "Thermostat",
+      "name_by_user": null,
+      "manufacturer": "Example Heating",
+      "model": "TH-100",
+      "area_id": null
+    },
+    {
+      "id": "dev_garage_motion",
+      "name": "Garage Motion",
+      "name_by_user": null,
+      "manufacturer": "Acme",
+      "model": "Motion Mini",
+      "area_id": "garage"
+    },
+    {
+      "id": "dev_smart_plug",
+      "name": "Smart Plug",
+      "name_by_user": null,
+      "manufacturer": "Example Power",
+      "model": "Plug-2",
+      "area_id": "kitchen"
+    }
+  ],
+  "entities": [
+    {
+      "id": "reg001",
+      "entity_id": "sensor.garage_temperature_air",
+      "device_id": "dev_climate_node",
+      "area_id": null,
+      "platform": "test",
+      "disabled_by": null,
+      "hidden_by": null,
+      "entity_category": null,
+      "name": null,
+      "original_name": "Garage Air Temperature"
+    },
+    {
+      "id": "reg002",
+      "entity_id": "sensor.garage_temperature_floor",
+      "device_id": "dev_climate_node",
+      "area_id": null,
+      "platform": "test",
+      "disabled_by": null,
+      "hidden_by": null,
+      "entity_category": null,
+      "name": null,
+      "original_name": "Garage Floor Temperature"
+    },
+    {
+      "id": "reg003",
+      "entity_id": "sensor.kitchen_temperature",
+      "device_id": "dev_kitchen_sensor",
+      "area_id": null,
+      "platform": "test",
+      "disabled_by": null,
+      "hidden_by": null,
+      "entity_category": null,
+      "name": null,
+      "original_name": "Kitchen Temperature"
+    },
+    {
+      "id": "reg004",
+      "entity_id": "sensor.living_room_temperature",
+      "device_id": "dev_thermostat",
+      "area_id": null,
+      "platform": "test",
+      "disabled_by": null,
+      "hidden_by": null,
+      "entity_category": null,
+      "name": null,
+      "original_name": "Living Room Temperature"
+    },
+    {
+      "id": "reg005",
+      "entity_id": "sensor.kitchen_humidity",
+      "device_id": "dev_kitchen_sensor",
+      "area_id": null,
+      "platform": "test",
+      "disabled_by": null,
+      "hidden_by": null,
+      "entity_category": null,
+      "name": null,
+      "original_name": "Kitchen Humidity"
+    },
+    {
+      "id": "reg006",
+      "entity_id": "sensor.garage_node_rssi",
+      "device_id": "dev_climate_node",
+      "area_id": null,
+      "platform": "test",
+      "disabled_by": null,
+      "hidden_by": null,
+      "entity_category": "diagnostic",
+      "name": null,
+      "original_name": "Garage Node RSSI"
+    },
+    {
+      "id": "reg007",
+      "entity_id": "binary_sensor.garage_motion",
+      "device_id": "dev_garage_motion",
+      "area_id": null,
+      "platform": "test",
+      "disabled_by": null,
+      "hidden_by": null,
+      "entity_category": null,
+      "name": null,
+      "original_name": "Garage Motion"
+    },
+    {
+      "id": "reg008",
+      "entity_id": "binary_sensor.hall_motion",
+      "device_id": null,
+      "area_id": "garage",
+      "platform": "test",
+      "disabled_by": null,
+      "hidden_by": null,
+      "entity_category": null,
+      "name": null,
+      "original_name": "Hall Motion"
+    },
+    {
+      "id": "reg009",
+      "entity_id": "binary_sensor.garage_node_connectivity",
+      "device_id": "dev_climate_node",
+      "area_id": null,
+      "platform": "test",
+      "disabled_by": null,
+      "hidden_by": null,
+      "entity_category": null,
+      "name": null,
+      "original_name": "Garage Node Connectivity"
+    },
+    {
+      "id": "reg010",
+      "entity_id": "switch.kitchen_heater",
+      "device_id": "dev_smart_plug",
+      "area_id": null,
+      "platform": "test",
+      "disabled_by": null,
+      "hidden_by": null,
+      "entity_category": null,
+      "name": null,
+      "original_name": "Kitchen Heater"
+    },
+    {
+      "id": "reg011",
+      "entity_id": "switch.kitchen_pump",
+      "device_id": "dev_smart_plug",
+      "area_id": null,
+      "platform": "test",
+      "disabled_by": null,
+      "hidden_by": null,
+      "entity_category": null,
+      "name": null,
+      "original_name": "Kitchen Pump"
+    },
+    {
+      "id": "reg012",
+      "entity_id": "climate.kitchen_thermostat",
+      "device_id": "dev_thermostat",
+      "area_id": "kitchen",
+      "platform": "test",
+      "disabled_by": null,
+      "hidden_by": null,
+      "entity_category": null,
+      "name": null,
+      "original_name": "Kitchen Thermostat"
+    },
+    {
+      "id": "reg013",
+      "entity_id": "person.resident_one",
+      "device_id": null,
+      "area_id": null,
+      "platform": "test",
+      "disabled_by": null,
+      "hidden_by": null,
+      "entity_category": null,
+      "name": "Resident One",
+      "original_name": "Resident One"
+    },
+    {
+      "id": "reg014",
+      "entity_id": "device_tracker.phone_one",
+      "device_id": null,
+      "area_id": null,
+      "platform": "test",
+      "disabled_by": null,
+      "hidden_by": null,
+      "entity_category": null,
+      "name": null,
+      "original_name": "Phone One"
+    },
+    {
+      "id": "reg015",
+      "entity_id": "update.garage_node_firmware",
+      "device_id": "dev_climate_node",
+      "area_id": null,
+      "platform": "test",
+      "disabled_by": null,
+      "hidden_by": null,
+      "entity_category": null,
+      "name": null,
+      "original_name": "Garage Node Firmware"
+    },
+    {
+      "id": "reg016",
+      "entity_id": "button.garage_node_restart",
+      "device_id": "dev_climate_node",
+      "area_id": null,
+      "platform": "test",
+      "disabled_by": null,
+      "hidden_by": null,
+      "entity_category": null,
+      "name": null,
+      "original_name": "Garage Node Restart"
+    },
+    {
+      "id": "reg017",
+      "entity_id": "sensor.workshop_temperature",
+      "device_id": null,
+      "area_id": null,
+      "platform": "test",
+      "disabled_by": null,
+      "hidden_by": null,
+      "entity_category": null,
+      "name": null,
+      "original_name": "Workshop Temperature"
+    },
+    {
+      "id": "reg018",
+      "entity_id": "sensor.kitchen_old_temperature",
+      "device_id": "dev_kitchen_sensor",
+      "area_id": null,
+      "platform": "test",
+      "disabled_by": "user",
+      "hidden_by": null,
+      "entity_category": null,
+      "name": null,
+      "original_name": "Kitchen Old Temperature"
+    },
+    {
+      "id": "reg019",
+      "entity_id": "sensor.washer_cycle",
+      "device_id": null,
+      "area_id": null,
+      "platform": "test",
+      "disabled_by": null,
+      "hidden_by": null,
+      "entity_category": null,
+      "name": null,
+      "original_name": "Washer Cycle"
+    }
+  ],
+  "states": [
+    {
+      "entity_id": "sensor.garage_temperature_air",
+      "state": "12.5",
+      "attributes": {
+        "state_class": "measurement",
+        "device_class": "temperature",
+        "unit_of_measurement": "°C",
+        "friendly_name": "Garage Air Temperature"
+      },
+      "last_changed": "2026-12-19T10:00:00.123456+00:00",
+      "last_updated": "2026-12-19T10:00:00.123456+00:00"
+    },
+    {
+      "entity_id": "sensor.garage_temperature_floor",
+      "state": "9.75",
+      "attributes": {
+        "state_class": "measurement",
+        "device_class": "temperature",
+        "unit_of_measurement": "°C",
+        "friendly_name": "Garage Floor Temperature"
+      },
+      "last_changed": "2026-12-19T10:00:00.123456+00:00",
+      "last_updated": "2026-12-19T10:00:00.123456+00:00"
+    },
+    {
+      "entity_id": "sensor.kitchen_temperature",
+      "state": "21.5",
+      "attributes": {
+        "state_class": "measurement",
+        "device_class": "temperature",
+        "unit_of_measurement": "°C",
+        "friendly_name": "Kitchen Temperature"
+      },
+      "last_changed": "2026-12-19T10:00:00.123456+00:00",
+      "last_updated": "2026-12-19T10:00:00.123456+00:00"
+    },
+    {
+      "entity_id": "sensor.living_room_temperature",
+      "state": "20.25",
+      "attributes": {
+        "state_class": "measurement",
+        "device_class": "temperature",
+        "unit_of_measurement": "°C",
+        "friendly_name": "Living Room Temperature"
+      },
+      "last_changed": "2026-12-19T10:00:00.123456+00:00",
+      "last_updated": "2026-12-19T10:00:00.123456+00:00"
+    },
+    {
+      "entity_id": "sensor.kitchen_humidity",
+      "state": "48",
+      "attributes": {
+        "state_class": "measurement",
+        "device_class": "humidity",
+        "unit_of_measurement": "%",
+        "friendly_name": "Kitchen Humidity"
+      },
+      "last_changed": "2026-12-19T10:00:00.123456+00:00",
+      "last_updated": "2026-12-19T10:00:00.123456+00:00"
+    },
+    {
+      "entity_id": "sensor.garage_node_rssi",
+      "state": "-61",
+      "attributes": {
+        "state_class": "measurement",
+        "device_class": "signal_strength",
+        "unit_of_measurement": "dBm",
+        "friendly_name": "Garage Node RSSI"
+      },
+      "last_changed": "2026-12-19T10:00:00.123456+00:00",
+      "last_updated": "2026-12-19T10:00:00.123456+00:00"
+    },
+    {
+      "entity_id": "binary_sensor.garage_motion",
+      "state": "off",
+      "attributes": {
+        "device_class": "motion",
+        "friendly_name": "Garage Motion"
+      },
+      "last_changed": "2026-12-19T10:00:00.123456+00:00",
+      "last_updated": "2026-12-19T10:00:00.123456+00:00"
+    },
+    {
+      "entity_id": "binary_sensor.hall_motion",
+      "state": "on",
+      "attributes": {
+        "device_class": "motion",
+        "friendly_name": "Hall Motion"
+      },
+      "last_changed": "2026-12-19T10:00:00.123456+00:00",
+      "last_updated": "2026-12-19T10:00:00.123456+00:00"
+    },
+    {
+      "entity_id": "binary_sensor.garage_node_connectivity",
+      "state": "on",
+      "attributes": {
+        "device_class": "connectivity",
+        "friendly_name": "Garage Node Connectivity"
+      },
+      "last_changed": "2026-12-19T10:00:00.123456+00:00",
+      "last_updated": "2026-12-19T10:00:00.123456+00:00"
+    },
+    {
+      "entity_id": "switch.kitchen_heater",
+      "state": "off",
+      "attributes": {
+        "friendly_name": "Kitchen Heater"
+      },
+      "last_changed": "2026-12-19T10:00:00.123456+00:00",
+      "last_updated": "2026-12-19T10:00:00.123456+00:00"
+    },
+    {
+      "entity_id": "switch.kitchen_pump",
+      "state": "on",
+      "attributes": {
+        "friendly_name": "Kitchen Pump"
+      },
+      "last_changed": "2026-12-19T10:00:00.123456+00:00",
+      "last_updated": "2026-12-19T10:00:00.123456+00:00"
+    },
+    {
+      "entity_id": "climate.kitchen_thermostat",
+      "state": "heat",
+      "attributes": {
+        "current_temperature": 21.5,
+        "temperature": 22,
+        "hvac_modes": [
+          "off",
+          "heat"
+        ],
+        "friendly_name": "Kitchen Thermostat"
+      },
+      "last_changed": "2026-12-19T10:00:00.123456+00:00",
+      "last_updated": "2026-12-19T10:00:00.123456+00:00"
+    },
+    {
+      "entity_id": "person.resident_one",
+      "state": "home",
+      "attributes": {
+        "friendly_name": "Resident One",
+        "id": "resident_one"
+      },
+      "last_changed": "2026-12-19T10:00:00.123456+00:00",
+      "last_updated": "2026-12-19T10:00:00.123456+00:00"
+    },
+    {
+      "entity_id": "device_tracker.phone_one",
+      "state": "home",
+      "attributes": {
+        "latitude": 10.0,
+        "longitude": 20.0,
+        "gps_accuracy": 15,
+        "source_type": "gps",
+        "friendly_name": "Phone One"
+      },
+      "last_changed": "2026-12-19T10:00:00.123456+00:00",
+      "last_updated": "2026-12-19T10:00:00.123456+00:00"
+    },
+    {
+      "entity_id": "update.garage_node_firmware",
+      "state": "off",
+      "attributes": {
+        "friendly_name": "Garage Node Firmware",
+        "installed_version": "1.0",
+        "latest_version": "1.0"
+      },
+      "last_changed": "2026-12-19T10:00:00.123456+00:00",
+      "last_updated": "2026-12-19T10:00:00.123456+00:00"
+    },
+    {
+      "entity_id": "button.garage_node_restart",
+      "state": "unknown",
+      "attributes": {
+        "friendly_name": "Garage Node Restart"
+      },
+      "last_changed": "2026-12-19T10:00:00.123456+00:00",
+      "last_updated": "2026-12-19T10:00:00.123456+00:00"
+    },
+    {
+      "entity_id": "sensor.workshop_temperature",
+      "state": "unavailable",
+      "attributes": {
+        "state_class": "measurement",
+        "device_class": "temperature",
+        "unit_of_measurement": "°C",
+        "friendly_name": "Workshop Temperature"
+      },
+      "last_changed": "2026-12-19T10:00:00.123456+00:00",
+      "last_updated": "2026-12-19T10:00:00.123456+00:00"
+    },
+    {
+      "entity_id": "sensor.kitchen_old_temperature",
+      "state": "19.0",
+      "attributes": {
+        "state_class": "measurement",
+        "device_class": "temperature",
+        "unit_of_measurement": "°C",
+        "friendly_name": "Kitchen Old Temperature"
+      },
+      "last_changed": "2026-12-19T10:00:00.123456+00:00",
+      "last_updated": "2026-12-19T10:00:00.123456+00:00"
+    },
+    {
+      "entity_id": "sensor.washer_cycle",
+      "state": "idle",
+      "attributes": {
+        "device_class": "enum",
+        "options": [
+          "idle",
+          "wash",
+          "rinse"
+        ],
+        "friendly_name": "Washer Cycle"
+      },
+      "last_changed": "2026-12-19T10:00:00.123456+00:00",
+      "last_updated": "2026-12-19T10:00:00.123456+00:00"
+    }
+  ]
+}
