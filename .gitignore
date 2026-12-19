@@ -1,0 +1,9 @@
+# Binaries
+/bin/
+coverage.out
+
+# Local secrets: never commit tokens
+.env
+
+# Local design and plan documents: never commit
+/docs/superpowers/

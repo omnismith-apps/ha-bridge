@@ -1,0 +1,50 @@
+# ha-bridge
+
+A Home Assistant add-on that sends the state of your home to an [Omnismith](https://omnismith.io) project.
+
+Home Assistant runs your home locally. Omnismith keeps the history, shows it from anywhere and sends alerts. ha-bridge connects the two. It suits remote sites that you do not visit every day: a country house, a rental flat, a garage or a small warehouse.
+
+> **Status: pilot.** The add-on is in early testing. Its data model and options can change.
+
+## Features
+
+- **No manual schema.** ha-bridge creates its templates and attributes in your project. It builds one record per site, per device and per entity from the Home Assistant registries.
+- **Time series.** Temperatures, humidity, power and other numeric sensors become metric series. On/off states (motion, doors, relays, connectivity) become 0/1 series, with every change.
+- **Change history.** Rare states, such as the mode of a thermostat, are record values with a change history.
+- **Works offline.** When the site loses internet, ha-bridge keeps the data on disk and sends it later with the original times.
+- **Health in Omnismith.** The site record shows when ha-bridge last reported, its queue and its errors. An Omnismith automation can alert you when a site goes offline.
+- **Private by default.** ha-bridge never sends people, device trackers, zones or GPS coordinates. It only reads Home Assistant. It never changes anything in your home.
+
+## How it works
+
+1. ha-bridge connects to Home Assistant through the Supervisor and reads the areas, devices, entities and their states.
+2. It selects the entities to send: by default, sensors, binary sensors, switches, climate and similar domains. You can add or remove entities with patterns.
+3. It creates the missing records in Omnismith and then follows state changes in real time.
+4. It writes numeric values at a fixed interval (5 minutes by default) and on/off changes as they happen.
+5. Every write goes through a queue on disk, so a restart or an outage loses no data.
+
+In Omnismith you then build dashboards, share the project with your family or clients, and add alerts such as "the freezer is warmer than −10 °C" or "the site sent no data for 30 minutes".
+
+## Installation
+
+You need Home Assistant OS or a Supervised installation, and an Omnismith project with an access token.
+
+1. In Home Assistant, open **Settings → Add-ons → Add-on store**.
+2. Open the menu (⋮) → **Repositories** and add `https://github.com/omnismith-apps/ha-bridge`.
+3. Install **Omnismith Bridge**.
+4. On the **Configuration** tab, enter your access token and project id.
+5. Start the add-on. Turn on **Auto update** if you want new versions without manual steps.
+
+The add-on documentation in Home Assistant describes every option.
+
+## Run outside the add-on
+
+The same binary runs next to any Home Assistant installation with a long-lived access token. Copy `.env.example` to `.env`, fill it, and run:
+
+```bash
+make run ARGS="run"
+```
+
+## License
+
+MIT
