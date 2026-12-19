@@ -41,6 +41,7 @@ At start the add-on writes one line to the log with the number of selected entit
 - `include`: the list of patterns to add to the default selection.
 - `exclude`: the list of patterns to remove from the selection.
 - `sample_interval`: the time in seconds between two samples of a numeric value. From 60 to 3600. The default is 300.
+- `min_point_gap`: the least time in seconds between two points of one numeric value. From 0 to 600. 0 writes each change. The default is 10.
 - `flush_interval`: the time in seconds between two sends to Omnismith. From 10 to 600. The default is 60.
 - `log_level`: one of `debug`, `info`, `warning` and `error`. The default is `info`.
 

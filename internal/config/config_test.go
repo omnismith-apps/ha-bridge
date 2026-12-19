@@ -162,6 +162,73 @@ func TestLoad_RejectsIntervalOutOfRange(t *testing.T) {
 	})
 }
 
+func TestLoadAddon_MinPointGap(t *testing.T) {
+	load := func(t *testing.T, opt string) (config.Config, error) {
+		t.Helper()
+		return config.LoadAddon(writeOptions(t, `{"omnismith_token": "t", "project_id": "p"`+opt+`}`), envOf(nil))
+	}
+	cases := []struct {
+		name, opt string
+		want      time.Duration
+	}{
+		{"missing key gives the default", "", config.DefaultMinPointGap},
+		{"30 seconds", `, "min_point_gap": 30`, 30 * time.Second},
+		{"zero writes each change", `, "min_point_gap": 0`, 0},
+		{"upper bound", `, "min_point_gap": 600`, 10 * time.Minute},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := load(t, tc.opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.MinPointGap != tc.want {
+				t.Errorf("MinPointGap = %v, want %v", cfg.MinPointGap, tc.want)
+			}
+		})
+	}
+	for _, opt := range []string{`, "min_point_gap": 601`, `, "min_point_gap": -1`} {
+		t.Run("rejects "+opt, func(t *testing.T) {
+			_, err := load(t, opt)
+			if err == nil || !strings.Contains(err.Error(), "min_point_gap") {
+				t.Fatalf("error = %v, want it to name min_point_gap", err)
+			}
+		})
+	}
+}
+
+func TestLoadEnv_MinPointGap(t *testing.T) {
+	base := map[string]string{"OMNISMITH_ACCESS_TOKEN": "t", "OMNISMITH_PROJECT_ID": "p"}
+	with := func(value string) map[string]string {
+		m := map[string]string{"HA_BRIDGE_MIN_POINT_GAP": value}
+		for k, v := range base {
+			m[k] = v
+		}
+		return m
+	}
+	cfg, err := config.LoadEnv(envOf(with("15s")))
+	if err != nil || cfg.MinPointGap != 15*time.Second {
+		t.Errorf("15s: gap %v, error %v", cfg.MinPointGap, err)
+	}
+	cfg, err = config.LoadEnv(envOf(with("0")))
+	if err != nil || cfg.MinPointGap != 0 {
+		t.Errorf("0: gap %v, error %v", cfg.MinPointGap, err)
+	}
+	cfg, err = config.LoadEnv(envOf(with("")))
+	if err != nil || cfg.MinPointGap != config.DefaultMinPointGap {
+		t.Errorf("empty: gap %v, error %v", cfg.MinPointGap, err)
+	}
+	if _, err = config.LoadEnv(envOf(with("abc"))); err == nil || !strings.Contains(err.Error(), "HA_BRIDGE_MIN_POINT_GAP") {
+		t.Errorf("abc: error = %v, want it to name HA_BRIDGE_MIN_POINT_GAP", err)
+	}
+	if _, err = config.LoadEnv(envOf(with("11m"))); err == nil || !strings.Contains(err.Error(), "HA_BRIDGE_MIN_POINT_GAP") {
+		t.Errorf("11m: error = %v, want it to name HA_BRIDGE_MIN_POINT_GAP", err)
+	}
+	if _, err = config.LoadEnv(envOf(with("-1s"))); err == nil || !strings.Contains(err.Error(), "HA_BRIDGE_MIN_POINT_GAP") {
+		t.Errorf("-1s: error = %v, want it to name HA_BRIDGE_MIN_POINT_GAP", err)
+	}
+}
+
 func TestLoadEnv_StandaloneMode(t *testing.T) {
 	cfg, err := config.LoadEnv(envOf(map[string]string{
 		"OMNISMITH_ACCESS_TOKEN":    "tok-1",

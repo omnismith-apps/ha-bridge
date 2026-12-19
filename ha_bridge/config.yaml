@@ -21,6 +21,7 @@ options:
   include: []
   exclude: []
   sample_interval: 300
+  min_point_gap: 10
   flush_interval: 60
   log_level: info
 schema:
@@ -33,5 +34,6 @@ schema:
   exclude:
     - str
   sample_interval: int(60,3600)
+  min_point_gap: int(0,600)
   flush_interval: int(10,600)
   log_level: list(debug|info|warning|error)

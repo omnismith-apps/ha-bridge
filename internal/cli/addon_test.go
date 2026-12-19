@@ -81,6 +81,7 @@ var probes = map[string]struct {
 	"exclude":         {`["switch.probe*"]`, func(c config.Config) bool { return slices.Equal(c.Exclude, []string{"switch.probe*"}) }},
 	"sample_interval": {`120`, func(c config.Config) bool { return c.SampleInterval == 2*time.Minute }},
 	"flush_interval":  {`30`, func(c config.Config) bool { return c.FlushInterval == 30*time.Second }},
+	"min_point_gap":   {`30`, func(c config.Config) bool { return c.MinPointGap == 30*time.Second }},
 	"log_level":       {`"error"`, func(c config.Config) bool { return c.LogLevel == slog.LevelError }},
 }
 
@@ -141,7 +142,7 @@ func TestAddonConfig_OptionsMatchLoader(t *testing.T) {
 	// The defaults of the options are the defaults of the loader.
 	cfg := loadWithOptions(t, c.Options)
 	if cfg.BaseURL != config.DefaultBaseURL || cfg.SampleInterval != config.DefaultSampleInterval ||
-		cfg.FlushInterval != config.DefaultFlushInterval || cfg.LogLevel != slog.LevelInfo ||
+		cfg.FlushInterval != config.DefaultFlushInterval || cfg.MinPointGap != config.DefaultMinPointGap || cfg.LogLevel != slog.LevelInfo ||
 		cfg.SiteName != "" || len(cfg.Include) != 0 || len(cfg.Exclude) != 0 {
 		t.Errorf("the defaults of config.yaml differ from the defaults of the loader: %+v", cfg)
 	}
@@ -156,6 +157,12 @@ func TestAddonConfig_RangesMatchLoader(t *testing.T) {
 	if int(config.MinSampleInterval.Seconds()) != 60 || int(config.MaxSampleInterval.Seconds()) != 3600 ||
 		int(config.MinFlushInterval.Seconds()) != 10 || int(config.MaxFlushInterval.Seconds()) != 600 {
 		t.Error("the limits of the loader changed: update config.yaml")
+	}
+	if c.Schema["min_point_gap"] != "int(0,600)" || c.Options["min_point_gap"] != 10 {
+		t.Errorf("min_point_gap: schema %v, default %v", c.Schema["min_point_gap"], c.Options["min_point_gap"])
+	}
+	if int(config.MinMinPointGap.Seconds()) != 0 || int(config.MaxMinPointGap.Seconds()) != 600 || config.DefaultMinPointGap != 10*time.Second {
+		t.Error("the limits of min_point_gap changed: update config.yaml")
 	}
 	if c.Schema["log_level"] != "list(debug|info|warning|error)" {
 		t.Errorf("log_level = %v", c.Schema["log_level"])

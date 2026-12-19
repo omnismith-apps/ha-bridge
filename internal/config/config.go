@@ -35,6 +35,10 @@ const (
 	MaxSampleInterval     = time.Hour
 	MinFlushInterval      = 10 * time.Second
 	MaxFlushInterval      = 10 * time.Minute
+	// DefaultMinPointGap is the least time between two points of one numeric value.
+	DefaultMinPointGap = 10 * time.Second
+	MinMinPointGap     = 0 * time.Second
+	MaxMinPointGap     = 10 * time.Minute
 
 	// AddonOptionsPath is the options file that the Supervisor writes.
 	AddonOptionsPath = "/data/options.json"
@@ -60,6 +64,7 @@ const (
 	EnvExclude         = "HA_BRIDGE_EXCLUDE"
 	EnvSampleInterval  = "HA_BRIDGE_SAMPLE_INTERVAL"
 	EnvFlushInterval   = "HA_BRIDGE_FLUSH_INTERVAL"
+	EnvMinPointGap     = "HA_BRIDGE_MIN_POINT_GAP"
 	EnvLogLevel        = "HA_BRIDGE_LOG_LEVEL"
 )
 
@@ -72,6 +77,7 @@ type Config struct {
 	SiteName                      string
 	Include, Exclude              []string
 	SampleInterval, FlushInterval time.Duration
+	MinPointGap                   time.Duration // the least time between two points of one numeric value. Zero writes each change.
 	LogLevel                      slog.Level
 	DataDir                       string
 }
@@ -95,7 +101,7 @@ func LoadDryRun(getenv func(string) string) (Config, error) {
 }
 
 // addonOptions is the shape of the options file. The names are the option
-// keys of the add-on. The intervals are in seconds.
+// keys of the add-on. The intervals and the gap are in seconds.
 type addonOptions struct {
 	OmnismithToken string   `json:"omnismith_token"`
 	ProjectID      string   `json:"project_id"`
@@ -105,6 +111,7 @@ type addonOptions struct {
 	Exclude        []string `json:"exclude"`
 	SampleInterval *int     `json:"sample_interval"`
 	FlushInterval  *int     `json:"flush_interval"`
+	MinPointGap    *int     `json:"min_point_gap"`
 	LogLevel       string   `json:"log_level"`
 }
 
@@ -140,6 +147,7 @@ func loadAddon(optionsPath string, getenv func(string) string, needOmnismith boo
 		Exclude:        cleanList(o.Exclude),
 		SampleInterval: DefaultSampleInterval,
 		FlushInterval:  DefaultFlushInterval,
+		MinPointGap:    DefaultMinPointGap,
 		DataDir:        AddonDataDir,
 	}
 	var errs []error
@@ -155,6 +163,9 @@ func loadAddon(optionsPath string, getenv func(string) string, needOmnismith boo
 	if o.FlushInterval != nil {
 		cfg.FlushInterval = time.Duration(*o.FlushInterval) * time.Second
 	}
+	if o.MinPointGap != nil {
+		cfg.MinPointGap = time.Duration(*o.MinPointGap) * time.Second
+	}
 	if o.LogLevel != "" {
 		lvl, err := parseLevel(o.LogLevel)
 		if err != nil {
@@ -162,7 +173,7 @@ func loadAddon(optionsPath string, getenv func(string) string, needOmnismith boo
 		}
 		cfg.LogLevel = lvl
 	}
-	errs = append(errs, finish(&cfg, "sample_interval", "flush_interval")...)
+	errs = append(errs, finish(&cfg, "sample_interval", "flush_interval", "min_point_gap")...)
 	return cfg, errors.Join(errs...)
 }
 
@@ -183,6 +194,7 @@ func loadEnv(getenv func(string) string, needOmnismith bool) (Config, error) {
 		Exclude:        cleanList(strings.Split(get(EnvExclude), ",")),
 		SampleInterval: DefaultSampleInterval,
 		FlushInterval:  DefaultFlushInterval,
+		MinPointGap:    DefaultMinPointGap,
 		DataDir:        get(EnvDataDir),
 	}
 	var errs []error
@@ -195,7 +207,7 @@ func loadEnv(getenv func(string) string, needOmnismith bool) (Config, error) {
 	for _, d := range []struct {
 		env string
 		dst *time.Duration
-	}{{EnvSampleInterval, &cfg.SampleInterval}, {EnvFlushInterval, &cfg.FlushInterval}} {
+	}{{EnvSampleInterval, &cfg.SampleInterval}, {EnvFlushInterval, &cfg.FlushInterval}, {EnvMinPointGap, &cfg.MinPointGap}} {
 		if v := get(d.env); v != "" {
 			parsed, err := time.ParseDuration(v)
 			if err != nil {
@@ -212,7 +224,7 @@ func loadEnv(getenv func(string) string, needOmnismith bool) (Config, error) {
 		}
 		cfg.LogLevel = lvl
 	}
-	errs = append(errs, finish(&cfg, EnvSampleInterval, EnvFlushInterval)...)
+	errs = append(errs, finish(&cfg, EnvSampleInterval, EnvFlushInterval, EnvMinPointGap)...)
 	return cfg, errors.Join(errs...)
 }
 
@@ -230,8 +242,8 @@ func (c Config) CheckHome() error {
 }
 
 // finish applies the defaults and checks the ranges. The names are the
-// option or variable names of the sample and flush intervals.
-func finish(cfg *Config, sampleName, flushName string) []error {
+// option or variable names of the sample interval, the flush interval and the point gap.
+func finish(cfg *Config, sampleName, flushName, gapName string) []error {
 	var errs []error
 	if cfg.BaseURL == "" {
 		cfg.BaseURL = DefaultBaseURL
@@ -244,6 +256,9 @@ func finish(cfg *Config, sampleName, flushName string) []error {
 	}
 	if cfg.FlushInterval < MinFlushInterval || cfg.FlushInterval > MaxFlushInterval {
 		errs = append(errs, fmt.Errorf("%s: the interval must be between %s and %s", flushName, MinFlushInterval, MaxFlushInterval))
+	}
+	if cfg.MinPointGap < MinMinPointGap || cfg.MinPointGap > MaxMinPointGap {
+		errs = append(errs, fmt.Errorf("%s: the gap must be between %s and %s", gapName, MinMinPointGap, MaxMinPointGap))
 	}
 	return errs
 }

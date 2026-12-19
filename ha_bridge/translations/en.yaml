@@ -20,6 +20,9 @@ configuration:
   sample_interval:
     name: Sample interval
     description: The time in seconds between two samples of each numeric value. From 60 to 3600.
+  min_point_gap:
+    name: Minimum point gap
+    description: The least time in seconds between two points of one numeric value. 0 writes each change. From 0 to 600.
   flush_interval:
     name: Send interval
     description: The time in seconds between two sends of the queued data to Omnismith. From 10 to 600.
