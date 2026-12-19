@@ -1,0 +1,279 @@
+package queue_test
+
+import (
+	"path/filepath"
+	"reflect"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/omnismith-apps/ha-bridge/internal/queue"
+)
+
+func open(t *testing.T, path string, max int) *queue.Queue {
+	t.Helper()
+	q, err := queue.Open(path, max)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = q.Close() })
+	return q
+}
+
+func record(key string) queue.Item {
+	return queue.Item{Kind: queue.KindRecord, Template: "ha_entity", Key: key, Attrs: map[string]string{"ha_name": key}}
+}
+
+func metric(key, value string, at time.Time) queue.Item {
+	return queue.Item{Kind: queue.KindMetric, Template: "ha_entity", Key: key,
+		Metrics: []queue.Metric{{Slug: "ha_value", Value: value, At: at}}}
+}
+
+func keys(items []queue.Item) []string {
+	var out []string
+	for _, it := range items {
+		out = append(out, it.Key)
+	}
+	return out
+}
+
+func TestQueue_FIFOAcrossReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "queue.db")
+	at := time.Date(2026, 12, 19, 10, 0, 0, 123456000, time.UTC)
+	q, err := queue.Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := []queue.Item{
+		record("a"),
+		{Kind: queue.KindState, Template: "ha_entity", Key: "b", Attrs: map[string]string{"ha_state": "heat"}, Bools: map[string]bool{"ha_available": true}, At: at},
+		metric("c", "21.5", at),
+	}
+	for _, it := range items {
+		if err := q.Push(it); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if q.Len() != 3 {
+		t.Fatalf("Len = %d", q.Len())
+	}
+	if err := q.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	q = open(t, path, 100)
+	if q.Len() != 3 {
+		t.Fatalf("Len after reopen = %d", q.Len())
+	}
+	got, err := q.Peek(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"a", "b", "c"}; !reflect.DeepEqual(keys(got), want) {
+		t.Fatalf("order = %v, want %v", keys(got), want)
+	}
+	if got[0].Seq >= got[1].Seq || got[1].Seq >= got[2].Seq || got[0].Seq == 0 {
+		t.Errorf("sequence numbers = %d %d %d", got[0].Seq, got[1].Seq, got[2].Seq)
+	}
+	if got[0].Kind != queue.KindRecord || got[0].Attrs["ha_name"] != "a" || got[0].Template != "ha_entity" {
+		t.Errorf("record item = %+v", got[0])
+	}
+	if got[1].Kind != queue.KindState || got[1].Attrs["ha_state"] != "heat" || !got[1].Bools["ha_available"] || !got[1].At.Equal(at) {
+		t.Errorf("state item = %+v", got[1])
+	}
+	if len(got[2].Metrics) != 1 || got[2].Metrics[0] != (queue.Metric{Slug: "ha_value", Value: "21.5", At: at}) {
+		t.Errorf("metric item = %+v", got[2])
+	}
+}
+
+func TestQueue_PeekLimitsTheCountAndDoesNotRemove(t *testing.T) {
+	q := open(t, filepath.Join(t.TempDir(), "q.db"), 100)
+	for _, k := range []string{"a", "b", "c", "d"} {
+		if err := q.Push(record(k)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := q.Peek(2)
+	if err != nil || !reflect.DeepEqual(keys(got), []string{"a", "b"}) {
+		t.Fatalf("Peek(2) = %v, %v", keys(got), err)
+	}
+	if again, _ := q.Peek(2); !reflect.DeepEqual(keys(again), []string{"a", "b"}) || q.Len() != 4 {
+		t.Fatalf("Peek must not remove items: %v, Len %d", keys(again), q.Len())
+	}
+	if none, err := q.Peek(0); err != nil || len(none) != 0 {
+		t.Fatalf("Peek(0) = %v, %v", none, err)
+	}
+}
+
+func TestQueue_AckRemoves(t *testing.T) {
+	q := open(t, filepath.Join(t.TempDir(), "q.db"), 100)
+	for _, k := range []string{"a", "b", "c"} {
+		if err := q.Push(record(k)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	items, _ := q.Peek(10)
+	if err := q.Ack(items[0].Seq, items[2].Seq, 9999); err != nil {
+		t.Fatal(err)
+	}
+	if q.Len() != 1 {
+		t.Fatalf("Len = %d, want 1", q.Len())
+	}
+	left, _ := q.Peek(10)
+	if !reflect.DeepEqual(keys(left), []string{"b"}) {
+		t.Fatalf("left = %v", keys(left))
+	}
+	if err := q.Ack(items[0].Seq); err != nil || q.Len() != 1 {
+		t.Fatalf("a second Ack of the same item must change nothing: %v, Len %d", err, q.Len())
+	}
+	if err := q.Ack(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestQueue_SequenceNeverRepeatsAfterTheQueueEmpties(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "q.db")
+	q, _ := queue.Open(path, 10)
+	_ = q.Push(record("a"))
+	first, _ := q.Peek(1)
+	_ = q.Ack(first[0].Seq)
+	_ = q.Close()
+	q = open(t, path, 10)
+	_ = q.Push(record("b"))
+	second, _ := q.Peek(1)
+	if second[0].Seq <= first[0].Seq {
+		t.Fatalf("sequence %d follows %d", second[0].Seq, first[0].Seq)
+	}
+}
+
+func TestQueue_LimitDropsOldestMetricFirst(t *testing.T) {
+	q := open(t, filepath.Join(t.TempDir(), "q.db"), 3)
+	at := time.Now()
+	for _, it := range []queue.Item{record("rec"), metric("m1", "1", at), metric("m2", "2", at)} {
+		if err := q.Push(it); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := q.Push(metric("m3", "3", at)); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := q.Peek(10)
+	if want := []string{"rec", "m2", "m3"}; !reflect.DeepEqual(keys(got), want) {
+		t.Fatalf("items = %v, want %v", keys(got), want)
+	}
+	if q.Dropped() != 1 || q.Len() != 3 {
+		t.Fatalf("Dropped = %d, Len = %d", q.Dropped(), q.Len())
+	}
+	// A new record also pushes out the oldest metric and keeps the other record.
+	if err := q.Push(record("rec2")); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = q.Peek(10)
+	if want := []string{"rec", "m3", "rec2"}; !reflect.DeepEqual(keys(got), want) {
+		t.Fatalf("items = %v, want %v", keys(got), want)
+	}
+	if q.Dropped() != 2 {
+		t.Fatalf("Dropped = %d", q.Dropped())
+	}
+}
+
+func TestQueue_LimitWithoutMetricsDropsTheOldestItem(t *testing.T) {
+	q := open(t, filepath.Join(t.TempDir(), "q.db"), 2)
+	for _, k := range []string{"a", "b", "c"} {
+		if err := q.Push(record(k)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, _ := q.Peek(10)
+	if want := []string{"b", "c"}; !reflect.DeepEqual(keys(got), want) {
+		t.Fatalf("items = %v, want %v", keys(got), want)
+	}
+	if q.Dropped() != 1 {
+		t.Fatalf("Dropped = %d", q.Dropped())
+	}
+}
+
+func TestQueue_DroppedSurvivesReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "q.db")
+	q, _ := queue.Open(path, 1)
+	_ = q.Push(metric("a", "1", time.Now()))
+	_ = q.Push(metric("b", "2", time.Now()))
+	_ = q.Push(metric("c", "3", time.Now()))
+	if q.Dropped() != 2 {
+		t.Fatalf("Dropped = %d", q.Dropped())
+	}
+	_ = q.Close()
+	q = open(t, path, 1)
+	if q.Dropped() != 2 {
+		t.Fatalf("Dropped after reopen = %d, want 2", q.Dropped())
+	}
+	got, _ := q.Peek(10)
+	if !reflect.DeepEqual(keys(got), []string{"c"}) {
+		t.Fatalf("items = %v", keys(got))
+	}
+}
+
+func TestQueue_AddDropped(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "q.db")
+	q, _ := queue.Open(path, 10)
+	if err := q.AddDropped(3); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.AddDropped(0); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.AddDropped(2); err != nil {
+		t.Fatal(err)
+	}
+	if q.Dropped() != 5 {
+		t.Fatalf("Dropped = %d, want 5", q.Dropped())
+	}
+	_ = q.Close()
+	q = open(t, path, 10)
+	if q.Dropped() != 5 {
+		t.Fatalf("Dropped after reopen = %d", q.Dropped())
+	}
+}
+
+func TestQueue_RejectsBadLimit(t *testing.T) {
+	if _, err := queue.Open(filepath.Join(t.TempDir(), "q.db"), 0); err == nil {
+		t.Fatal("a limit of 0 must be an error")
+	}
+}
+
+func TestQueue_SecondOpenOfTheSameFileFails(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "q.db")
+	open(t, path, 10)
+	if _, err := queue.Open(path, 10); err == nil {
+		t.Fatal("two processes must not share a queue file")
+	}
+}
+
+func TestQueue_ConcurrentPushKeepsEveryItem(t *testing.T) {
+	q := open(t, filepath.Join(t.TempDir(), "q.db"), 1000)
+	var wg sync.WaitGroup
+	for g := range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 25 {
+				if err := q.Push(metric("m", strconv.Itoa(g), time.Now())); err != nil {
+					t.Error(err)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	got, _ := q.Peek(1000)
+	if len(got) != 100 || q.Len() != 100 {
+		t.Fatalf("items = %d, Len = %d", len(got), q.Len())
+	}
+	seen := map[uint64]bool{}
+	for _, it := range got {
+		if seen[it.Seq] {
+			t.Fatalf("sequence %d appears twice", it.Seq)
+		}
+		seen[it.Seq] = true
+	}
+}
