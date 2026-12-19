@@ -21,17 +21,22 @@ const (
 
 const usage = `usage:
   ha-bridge version
+  ha-bridge schema plan    # exit 2 when changes are pending
+  ha-bridge schema apply   # create what is missing, additive only
 `
 
 // Run runs one command and returns its exit code.
-func Run(_ context.Context, args []string, stdout, stderr io.Writer, _ func(string) string) int {
+func Run(ctx context.Context, args []string, stdout, stderr io.Writer, getenv func(string) string) int {
 	if len(args) == 0 {
 		fmt.Fprint(stderr, usage)
 		return ExitUsage
 	}
-	if args[0] == "version" {
+	switch args[0] {
+	case "version":
 		fmt.Fprintf(stdout, "ha-bridge %s\n", Version)
 		return ExitOK
+	case "schema":
+		return runSchema(ctx, args[1:], stdout, stderr, getenv)
 	}
 	fmt.Fprintf(stderr, "unknown command %q\n%s", args[0], usage)
 	return ExitUsage
