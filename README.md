@@ -29,13 +29,33 @@ In Omnismith you then build dashboards, share the project with your team or clie
 
 You need Home Assistant OS or a Supervised installation, and an Omnismith project with an access token.
 
-1. In Home Assistant, open **Settings → Add-ons → Add-on store**.
+1. In Home Assistant, open **Settings → Apps → App store**. Older versions of Home Assistant call these **Add-ons** and **Add-on store**.
 2. Open the menu (⋮) → **Repositories** and add `https://github.com/omnismith-apps/ha-bridge`.
-3. Install **Omnismith Bridge**.
+3. Reload the store page and install **Omnismith Bridge**.
 4. On the **Configuration** tab, enter your access token and project id.
 5. Start the add-on. Turn on **Auto update** if you want new versions without manual steps.
 
 The add-on documentation in Home Assistant describes every option.
+
+### If the store says that the Supervisor has no internet connection
+
+The Supervisor checks its connection with a request to `checkonline.home-assistant.io`. Some networks block this address, although the rest of the internet works. Then the store refuses to add a repository with "no supervisor internet connection". To check, run these commands in the Terminal app:
+
+```bash
+curl -sS -m 10 -o /dev/null -w '%{http_code}\n' https://checkonline.home-assistant.io/online.txt
+```
+
+```bash
+curl -sS -m 10 -o /dev/null -w '%{http_code}\n' https://ghcr.io/v2/
+```
+
+If only the first command fails, tell the Supervisor to ignore its connection check:
+
+```bash
+ha jobs options --ignore-conditions internet_system --ignore-conditions internet_host
+```
+
+`ha jobs reset` restores the default.
 
 ## Run outside the add-on
 
