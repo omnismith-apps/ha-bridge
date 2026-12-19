@@ -5,11 +5,16 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"log/slog"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/omnismith-apps/go-kit/omni"
 
 	"github.com/omnismith-apps/ha-bridge/internal/catalog"
 	"github.com/omnismith-apps/ha-bridge/internal/hass"
@@ -24,12 +29,12 @@ const (
 	unavailableAfter = 5 * time.Minute
 	// readWorkers is the most reads of Omnismith that run at the same time.
 	readWorkers = 4
-	// adoptTimeout limits the reads for an entity that becomes selected after the last sync.
-	adoptTimeout = 15 * time.Second
 	// resendsPerMonth and healthPerMonth are parts of the volume estimate:
 	// one re-send each hour, and one health point each 10 minutes.
 	resendsPerMonth = 720
 	healthPerMonth  = 4320
+	// memoryGroup is the group of the queue memory that holds what the engine knows about the records.
+	memoryGroup = "engine"
 )
 
 // Reader reads records from Omnismith. *omni.Client satisfies it.
@@ -47,7 +52,10 @@ type Options struct {
 	Queue        *queue.Queue
 	IDs          publish.IDs
 	Reader       Reader
-	Log          *slog.Logger
+	// Memory keeps what the engine knows about the records, so that a restart needs no read of Omnismith.
+	// It can be nil. Then the engine reads each record after a restart.
+	Memory queue.Memory
+	Log    *slog.Logger
 }
 
 // availability is what Omnismith holds in ha_available for an entity.
@@ -59,25 +67,44 @@ const (
 	availFalse
 )
 
-// rec is what the engine knows about one record in Omnismith.
+// rec is what the engine knows about one record in Omnismith. The engine
+// keeps it in the queue memory, so that it survives a restart.
 type rec struct {
 	// dims are the text values of the record in Omnismith.
 	dims map[string]string
 	// deviceKey is the key of the device record that the entity record points to.
 	// It is empty when the engine does not know it.
 	deviceKey string
+	// state is ha_state, and avail is ha_available, of an entity record.
+	state      string
+	stateKnown bool
+	avail      availability
+	// lastErr is ha_last_error of the site record.
+	lastErr string
+	// unchecked is true when the engine queued the record without a read of Omnismith, because Omnismith did not answer.
+	// The engine reads the record again later.
+	unchecked bool
+}
+
+// recJSON is the form of a rec in the queue memory.
+type recJSON struct {
+	Dims       map[string]string `json:"dims,omitempty"`
+	DeviceKey  string            `json:"device_key,omitempty"`
+	State      string            `json:"state,omitempty"`
+	StateKnown bool              `json:"state_known,omitempty"`
+	Avail      int               `json:"avail,omitempty"`
+	LastErr    string            `json:"last_error,omitempty"`
+	Unchecked  bool              `json:"unchecked,omitempty"`
 }
 
 // ent is the memory of one selected entity.
 type ent struct {
-	key, entityID string
-	kind          model.Kind
-	last          hass.State
+	key, rid, entityID string
+	kind               model.Kind
+	last               hass.State
+	r                  *rec
 
-	state      string // ha_state in Omnismith
-	stateKnown bool
-	avail      availability
-	since      time.Time // when the entity became unavailable. It is zero when the entity is available.
+	since time.Time // when the entity became unavailable. It is zero when the entity is available.
 
 	value, target       float64 // latest numeric value, or the current and target temperature
 	hasValue, hasTarget bool
@@ -86,7 +113,7 @@ type ent struct {
 	needPoint           bool // the next on/off value needs a point even when it is the same
 }
 
-// Engine decides what to write. One goroutine must call its methods.
+// Engine decides what to write. One goroutine must call its methods, except SelectedCount and Unchecked.
 type Engine struct {
 	o   Options
 	log *slog.Logger
@@ -97,9 +124,14 @@ type Engine struct {
 	order []*ent          // sorted by entity id
 	view  view
 
-	lastErr    string
-	nonZero    bool // the last heartbeat had a queue depth or a drop count that was not zero
-	siteLoaded bool
+	lastErr string
+	nonZero bool // the last heartbeat had a queue depth or a drop count that was not zero
+
+	out   []queue.Item    // the items of the call that runs. commit pushes them in one transaction.
+	dirty map[string]bool // the records whose memory changed
+
+	selected  atomic.Int64
+	unchecked atomic.Int64
 }
 
 // view is the part of the last snapshot that the engine keeps.
@@ -111,13 +143,101 @@ type view struct {
 	states  map[string]hass.State
 }
 
-// New makes an engine.
+// New makes an engine. When Options.Memory is set, the engine loads what it knew at the last run.
 func New(o Options) *Engine {
 	if o.Log == nil {
 		o.Log = slog.Default()
 	}
-	return &Engine{o: o, log: o.Log, recs: map[string]*rec{}, ents: map[string]*ent{}, byID: map[string]*ent{},
+	e := &Engine{o: o, log: o.Log, recs: map[string]*rec{}, ents: map[string]*ent{}, byID: map[string]*ent{}, dirty: map[string]bool{},
 		view: view{areas: map[string]string{}, devices: map[string]hass.Device{}, entries: map[string]*hass.EntityEntry{}, states: map[string]hass.State{}}}
+	e.loadMemory()
+	return e
+}
+
+// loadMemory reads the records that the engine stored at the last run.
+func (e *Engine) loadMemory() {
+	if e.o.Memory == nil {
+		return
+	}
+	stored, err := e.o.Memory.LoadMemory(memoryGroup)
+	if err != nil {
+		e.log.Warn("cannot read the memory of the engine: the engine reads the records from Omnismith", "error", err)
+		return
+	}
+	for rid, raw := range stored {
+		var j recJSON
+		if err := json.Unmarshal(raw, &j); err != nil {
+			continue
+		}
+		if j.Dims == nil {
+			j.Dims = map[string]string{}
+		}
+		e.recs[rid] = &rec{dims: j.Dims, deviceKey: j.DeviceKey, state: j.State, stateKnown: j.StateKnown,
+			avail: availability(j.Avail), lastErr: j.LastErr, unchecked: j.Unchecked}
+	}
+	if site := e.recs[recordID(catalog.TemplateSite, model.SiteKey(e.o.SiteID))]; site != nil {
+		e.lastErr = site.lastErr
+	}
+	e.countUnchecked()
+}
+
+func (e *Engine) markDirty(rid string) { e.dirty[rid] = true }
+
+// persist writes the records whose memory changed.
+func (e *Engine) persist() error {
+	if e.o.Memory == nil || len(e.dirty) == 0 {
+		return nil
+	}
+	values := make(map[string][]byte, len(e.dirty))
+	for rid := range e.dirty {
+		r := e.recs[rid]
+		if r == nil {
+			continue
+		}
+		raw, err := json.Marshal(recJSON{Dims: r.dims, DeviceKey: r.deviceKey, State: r.state, StateKnown: r.stateKnown,
+			Avail: int(r.avail), LastErr: r.lastErr, Unchecked: r.unchecked})
+		if err != nil {
+			return err
+		}
+		values[rid] = raw
+	}
+	if err := e.o.Memory.PutMemory(memoryGroup, values); err != nil {
+		return err
+	}
+	e.dirty = map[string]bool{}
+	return nil
+}
+
+func (e *Engine) countUnchecked() {
+	var n int64
+	for _, r := range e.recs {
+		if r.unchecked {
+			n++
+		}
+	}
+	e.unchecked.Store(n)
+}
+
+// Unchecked returns the number of records that the engine queued without a read of Omnismith. It is safe to call from any goroutine.
+func (e *Engine) Unchecked() int { return int(e.unchecked.Load()) }
+
+// emit adds an item to the output of the call that runs.
+func (e *Engine) emit(it queue.Item) { e.out = append(e.out, it) }
+
+// commit pushes the items of the call in one transaction, and then stores the
+// memory. It pushes the items first: after a crash between the two steps, the
+// engine queues an item again. It never loses one.
+func (e *Engine) commit() error {
+	e.countUnchecked()
+	e.selected.Store(int64(len(e.order)))
+	if len(e.out) > 0 {
+		items := e.out
+		e.out = nil
+		if err := e.o.Queue.PushMany(items); err != nil {
+			return err
+		}
+	}
+	return e.persist()
 }
 
 func recordID(template, key string) string { return template + "\x00" + key }
@@ -192,7 +312,7 @@ func (e *Engine) buildWants(v view, states []hass.State, withSite bool) ([]*want
 		rec := model.EntityRecord(e.o.SiteID, entry, st, v.devices, v.areas)
 		en := e.ents[rec.Key]
 		if en == nil {
-			en = &ent{key: rec.Key}
+			en = &ent{key: rec.Key, rid: recordID(catalog.TemplateEntity, rec.Key)}
 		}
 		en.entityID = st.EntityID
 		en.kind = model.KindOf(st.EntityID, st)
@@ -227,40 +347,78 @@ func (e *Engine) siteRef() queue.Ref {
 	return queue.Ref{Template: catalog.TemplateSite, Key: model.SiteKey(e.o.SiteID)}
 }
 
-// remote is what Omnismith holds for a record that the engine does not know yet.
+// remote is what Omnismith holds for a record that the engine reads. When
+// err is set, the read failed with a temporary error, and the engine does not know the record.
 type remote struct {
 	exists bool
 	vals   map[string]string
+	err    error
 }
 
-// fetch reads the records that the engine does not know, up to 4 at the same time.
-// It changes nothing in the engine, so an error leaves the engine as it was.
+// temporary tells whether an error of Omnismith can end by itself: a network
+// error, a timeout, a 408, a 429 and a 5xx. A refused token is not temporary.
+func temporary(err error) bool {
+	var api *omni.APIError
+	if errors.As(err, &api) {
+		return api.Status == 408 || api.Status == 429 || api.Status >= 500
+	}
+	return !errors.Is(err, context.Canceled)
+}
+
+// fetch reads the records that the engine does not know, and the records that
+// it did not check, up to 4 at the same time. After the first temporary error
+// it reads nothing more, because the other reads would fail too. A read that
+// fails with a temporary error gives a remote with err set. Any other error
+// ends the fetch. The fetch changes nothing in the engine.
 func (e *Engine) fetch(ctx context.Context, wants []*want) (map[string]*remote, error) {
-	out := map[string]*remote{}
-	var unknown []*want
+	var todo []*want
 	for _, w := range wants {
-		if e.recs[recordID(w.rec.Template, w.rec.Key)] == nil {
-			unknown = append(unknown, w)
+		if r := e.recs[recordID(w.rec.Template, w.rec.Key)]; r == nil || r.unchecked {
+			todo = append(todo, w)
 		}
 	}
-	results := make([]remote, len(unknown))
-	errs := make([]error, len(unknown))
+	results := make([]remote, len(todo))
+	var offline atomic.Bool
+	var mu sync.Mutex
+	var fatal error
+	fail := func(i int, err error) {
+		if ctx.Err() == nil && temporary(err) {
+			offline.Store(true)
+			results[i].err = err
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if fatal == nil {
+			fatal = err
+		}
+	}
 	sem := make(chan struct{}, readWorkers)
 	var wg sync.WaitGroup
-	for i, w := range unknown {
+	for i, w := range todo {
 		wg.Add(1)
 		sem <- struct{}{}
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
+			if offline.Load() {
+				results[i].err = errors.New("the server of Omnismith does not answer")
+				return
+			}
 			id, found, err := e.o.Reader.EntityByKey(ctx, w.rec.Template, w.rec.Key)
-			if err != nil || !found {
-				errs[i] = err
+			if err != nil {
+				fail(i, err)
+				return
+			}
+			if !found {
 				return
 			}
 			vals, err := e.o.Reader.EntityValues(ctx, id, readSlugs(w.rec.Template)...)
+			if errors.Is(err, omni.ErrNotFound) {
+				return
+			}
 			if err != nil {
-				errs[i] = err
+				fail(i, err)
 				return
 			}
 			e.o.IDs.SetID(w.rec.Template, w.rec.Key, id)
@@ -268,67 +426,80 @@ func (e *Engine) fetch(ctx context.Context, wants []*want) (map[string]*remote, 
 		}()
 	}
 	wg.Wait()
-	for i, w := range unknown {
-		if errs[i] != nil {
-			return nil, errs[i]
-		}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if fatal != nil {
+		return nil, fatal
+	}
+	out := make(map[string]*remote, len(todo))
+	for i, w := range todo {
 		out[recordID(w.rec.Template, w.rec.Key)] = &results[i]
 	}
 	return out, nil
 }
 
-// syncWants brings Omnismith up to date with the wanted records. It reads
-// the records that it does not know. It pushes a record only when the record
-// is new or when a text value differs from what Omnismith holds.
-func (e *Engine) syncWants(ctx context.Context, wants []*want) error {
-	remotes, err := e.fetch(ctx, wants)
-	if err != nil {
-		return err
-	}
+// applyWants brings Omnismith up to date with the wanted records. A record
+// that the engine does not know is new when Omnismith says that it is not
+// there. It is also new and not checked when the read failed or the caller
+// made no read (the remotes are nil). A record that the engine knows is
+// pushed only when a text value differs. A record that Omnismith holds gives
+// its values to the engine.
+func (e *Engine) applyWants(wants []*want, remotes map[string]*remote) {
 	for _, w := range wants {
 		rid := recordID(w.rec.Template, w.rec.Key)
 		r := e.recs[rid]
+		rm := remotes[rid]
 		isNew := false
-		if r == nil {
+		switch {
+		case r == nil:
 			r = &rec{dims: map[string]string{}}
 			e.recs[rid] = r
-			if rm := remotes[rid]; rm != nil && rm.exists {
-				for _, slug := range dimSlugs(w.rec.Template) {
-					r.dims[slug] = rm.vals[slug]
-				}
-				e.loadRemote(w, rm.vals)
-			} else {
+			e.markDirty(rid)
+			switch {
+			case rm != nil && rm.exists:
+				e.loadRemote(rid, w, r, rm.vals)
+			case rm != nil && rm.err == nil:
 				isNew = true
+			default:
+				isNew, r.unchecked = true, true
 			}
+		case r.unchecked && rm != nil && rm.exists:
+			e.loadRemote(rid, w, r, rm.vals)
 		}
-		if err := e.pushRecord(w, r, isNew); err != nil {
-			return err
+		if w.ent != nil {
+			w.ent.r = r
 		}
+		e.pushRecord(rid, w, r, isNew)
 	}
-	return nil
 }
 
-// loadRemote takes the memory of an entity or of the site from the values that Omnismith holds.
-func (e *Engine) loadRemote(w *want, vals map[string]string) {
+// loadRemote takes the memory of a record from the values that Omnismith holds.
+func (e *Engine) loadRemote(rid string, w *want, r *rec, vals map[string]string) {
+	e.markDirty(rid)
+	r.dims = map[string]string{}
+	for _, slug := range dimSlugs(w.rec.Template) {
+		r.dims[slug] = vals[slug]
+	}
+	r.unchecked = false
 	switch w.rec.Template {
 	case catalog.TemplateSite:
-		if !e.siteLoaded {
-			e.lastErr = vals[catalog.AttrLastError]
-			e.siteLoaded = true
-		}
+		r.lastErr = vals[catalog.AttrLastError]
+		e.lastErr = r.lastErr
 	case catalog.TemplateEntity:
-		w.ent.state, w.ent.stateKnown = vals[catalog.AttrState], true
+		r.state, r.stateKnown = vals[catalog.AttrState], true
+		r.avail = availUnknown
 		switch vals[catalog.AttrAvailable] {
 		case "true", "1":
-			w.ent.avail = availTrue
+			r.avail = availTrue
 		case "false", "0":
-			w.ent.avail = availFalse
+			r.avail = availFalse
 		}
 	}
 }
 
-// pushRecord pushes the record when it is new or its text values changed.
-func (e *Engine) pushRecord(w *want, r *rec, isNew bool) error {
+// pushRecord queues the record when it is new or its text values changed.
+func (e *Engine) pushRecord(rid string, w *want, r *rec, isNew bool) {
 	want := map[string]string{}
 	for k, v := range w.rec.Attrs {
 		want[k], _ = v.(string)
@@ -349,28 +520,32 @@ func (e *Engine) pushRecord(w *want, r *rec, isNew bool) error {
 	case isNew:
 		refs, bools = w.refs, w.bools
 		if w.ent != nil && bools[catalog.AttrAvailable] {
-			w.ent.avail = availTrue
+			r.avail = availTrue
 		}
 	case w.ent != nil && r.deviceKey != "" && w.deviceKey != "" && r.deviceKey != w.deviceKey:
 		refs = map[string]queue.Ref{catalog.AttrDeviceRef: w.refs[catalog.AttrDeviceRef]}
 	}
-	if w.ent != nil {
+	if w.ent != nil && r.deviceKey != w.deviceKey {
 		r.deviceKey = w.deviceKey
+		e.markDirty(rid)
 	}
 	if !isNew && len(attrs) == 0 && len(refs) == 0 {
-		return nil
+		return
 	}
+	e.markDirty(rid)
 	for slug, v := range attrs {
 		r.dims[slug] = v
 	}
-	return e.o.Queue.Push(queue.Item{Kind: queue.KindRecord, Template: w.rec.Template, Key: w.rec.Key, Label: w.label,
-		Attrs: attrs, Bools: bools, Refs: refs})
+	e.emit(queue.Item{Kind: queue.KindRecord, Template: w.rec.Template, Key: w.rec.Key, Label: w.label, Attrs: attrs, Bools: bools, Refs: refs})
 }
 
 // Sync brings Omnismith up to date with a fresh snapshot. The runner calls
 // it after each connection and after each registry change. It writes no
-// text value that Omnismith holds already. It returns an error only when it
-// cannot read Omnismith or write the queue.
+// text value that Omnismith holds already. A record that the engine does not
+// know is read from Omnismith. When Omnismith does not answer, the engine
+// queues the record as new and marks it as not checked: the next sync reads
+// it again. Sync returns an error only for an error that a wait does not
+// fix, for example a refused token, or when it cannot write the queue.
 func (e *Engine) Sync(ctx context.Context, snap hass.Snapshot, now time.Time) error {
 	v := newView(snap)
 	var states []hass.State
@@ -378,9 +553,11 @@ func (e *Engine) Sync(ctx context.Context, snap hass.Snapshot, now time.Time) er
 		states = append(states, v.states[id])
 	}
 	wants, ents := e.buildWants(v, states, true)
-	if err := e.syncWants(ctx, wants); err != nil {
+	remotes, err := e.fetch(ctx, wants)
+	if err != nil {
 		return err
 	}
+	e.applyWants(wants, remotes)
 	e.view = v
 	e.ents = ents
 	e.byID = make(map[string]*ent, len(ents))
@@ -392,18 +569,17 @@ func (e *Engine) Sync(ctx context.Context, snap hass.Snapshot, now time.Time) er
 	slices.SortFunc(e.order, func(a, b *ent) int { return strings.Compare(a.entityID, b.entityID) })
 	for _, w := range wants {
 		if w.ent != nil {
-			if err := e.applyState(w.ent, w.state, now, true); err != nil {
-				return err
-			}
+			e.applyState(w.ent, w.state, now, true)
 		}
 	}
-	return nil
+	return e.commit()
 }
 
 // adopt makes the record of an entity that the last sync did not select,
-// and that a state change now selects. It returns nil for an entity that
-// the last sync did not know at all: the registry tells about such an entity
-// first, and the next sync takes it.
+// and that a state change now selects. It reads nothing: the record is
+// queued as new and not checked, and the next sync reads it. It returns nil
+// for an entity that the last sync did not know at all: the registry tells
+// about such an entity first, and the next sync takes it.
 func (e *Engine) adopt(st hass.State) *ent {
 	entry, hasEntry := e.view.entries[st.EntityID]
 	_, hasState := e.view.states[st.EntityID]
@@ -413,13 +589,8 @@ func (e *Engine) adopt(st hass.State) *ent {
 	if !selection.Selected(e.o.Rules, entry, st) {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), adoptTimeout)
-	defer cancel()
 	wants, ents := e.buildWants(e.view, []hass.State{st}, false)
-	if err := e.syncWants(ctx, wants); err != nil {
-		e.log.Warn("cannot add an entity to Omnismith yet", "entity", st.EntityID, "error", err)
-		return nil
-	}
+	e.applyWants(wants, nil)
 	for key, en := range ents {
 		e.ents[key] = en
 		e.byID[en.entityID] = en
@@ -445,7 +616,8 @@ func (e *Engine) Handle(ev hass.Event, now time.Time) {
 			return
 		}
 	}
-	if err := e.applyState(en, st, now, false); err != nil {
+	e.applyState(en, st, now, false)
+	if err := e.commit(); err != nil {
 		e.log.Error("cannot queue a write", "entity", st.EntityID, "error", err)
 	}
 }
@@ -453,7 +625,7 @@ func (e *Engine) Handle(ev hass.Event, now time.Time) {
 // applyState updates the memory of an entity with a state. It queues the
 // writes that follow. At sync, an on/off value that is new to the engine gets
 // its point at the time of the sync and not at the time of the last change.
-func (e *Engine) applyState(en *ent, st hass.State, now time.Time, atSync bool) error {
+func (e *Engine) applyState(en *ent, st hass.State, now time.Time, atSync bool) {
 	en.last = st
 	at := st.LastChanged
 	if at.IsZero() {
@@ -465,15 +637,13 @@ func (e *Engine) applyState(en *ent, st hass.State, now time.Time, atSync bool) 
 		}
 		en.hasValue, en.hasTarget = false, false
 		en.needPoint = true
-		return nil
+		return
 	}
 	en.since = time.Time{}
-	if en.avail != availTrue {
-		err := e.pushState(catalog.TemplateEntity, en.key, en.entityID, nil, map[string]bool{catalog.AttrAvailable: true}, at)
-		if err != nil {
-			return err
-		}
-		en.avail = availTrue
+	if en.r.avail != availTrue {
+		e.emitState(catalog.TemplateEntity, en.key, en.entityID, nil, map[string]bool{catalog.AttrAvailable: true}, at)
+		en.r.avail = availTrue
+		e.markDirty(en.rid)
 	}
 	switch en.kind {
 	case model.KindNumeric:
@@ -481,45 +651,39 @@ func (e *Engine) applyState(en *ent, st hass.State, now time.Time, atSync bool) 
 	case model.KindOnOff:
 		v, ok := model.OnOff(st.State)
 		if !ok {
-			return nil
+			return
 		}
 		if !en.hasOnOff || en.onoff != v || en.needPoint {
 			pointAt := at
 			if atSync && !en.hasOnOff {
 				pointAt = now
 			}
-			err := e.pushMetric(catalog.TemplateEntity, en.key, en.entityID, queue.Metric{Slug: catalog.AttrValue, Value: model.FormatValue(float64(v)), At: pointAt})
-			if err != nil {
-				return err
-			}
+			e.emitMetric(catalog.TemplateEntity, en.key, en.entityID, queue.Metric{Slug: catalog.AttrValue, Value: model.FormatValue(float64(v)), At: pointAt})
 		}
 		en.onoff, en.hasOnOff, en.needPoint = v, true, false
 	default:
 		if model.Domain(st.EntityID) == "climate" {
 			en.value, en.target, en.hasValue, en.hasTarget = model.ClimateValues(st)
 		}
-		if !en.stateKnown || en.state != st.State {
-			err := e.pushState(catalog.TemplateEntity, en.key, en.entityID, map[string]string{catalog.AttrState: st.State}, nil, at)
-			if err != nil {
-				return err
-			}
-			en.state, en.stateKnown = st.State, true
+		if !en.r.stateKnown || en.r.state != st.State {
+			e.emitState(catalog.TemplateEntity, en.key, en.entityID, map[string]string{catalog.AttrState: st.State}, nil, at)
+			en.r.state, en.r.stateKnown = st.State, true
+			e.markDirty(en.rid)
 		}
 	}
-	return nil
 }
 
-func (e *Engine) pushState(template, key, label string, attrs map[string]string, bools map[string]bool, at time.Time) error {
-	return e.o.Queue.Push(queue.Item{Kind: queue.KindState, Template: template, Key: key, Label: label, Attrs: attrs, Bools: bools, At: at})
+func (e *Engine) emitState(template, key, label string, attrs map[string]string, bools map[string]bool, at time.Time) {
+	e.emit(queue.Item{Kind: queue.KindState, Template: template, Key: key, Label: label, Attrs: attrs, Bools: bools, At: at})
 }
 
-func (e *Engine) pushMetric(template, key, label string, points ...queue.Metric) error {
-	return e.o.Queue.Push(queue.Item{Kind: queue.KindMetric, Template: template, Key: key, Label: label, Metrics: points})
+func (e *Engine) emitMetric(template, key, label string, points ...queue.Metric) {
+	e.emit(queue.Item{Kind: queue.KindMetric, Template: template, Key: key, Label: label, Metrics: points})
 }
 
-// logPushError logs an error of the queue. The queue is on disk, so an error here is rare and serious.
-func (e *Engine) logPushError(err error) {
-	if err != nil {
+// commitOrLog commits the output of a call that has no error to return.
+func (e *Engine) commitOrLog() {
+	if err := e.commit(); err != nil {
 		e.log.Error("cannot queue a write", "error", err)
 	}
 }
@@ -542,9 +706,10 @@ func (e *Engine) Sample(now time.Time) {
 			}
 		}
 		if len(points) > 0 {
-			e.logPushError(e.pushMetric(catalog.TemplateEntity, en.key, en.entityID, points...))
+			e.emitMetric(catalog.TemplateEntity, en.key, en.entityID, points...)
 		}
 	}
+	e.commitOrLog()
 }
 
 // ResendOnOff queues the current 0 or 1 of each on/off entity, so that a
@@ -554,45 +719,49 @@ func (e *Engine) ResendOnOff(now time.Time) {
 		if en.kind != model.KindOnOff || !en.hasOnOff || !en.since.IsZero() {
 			continue
 		}
-		e.logPushError(e.pushMetric(catalog.TemplateEntity, en.key, en.entityID,
-			queue.Metric{Slug: catalog.AttrValue, Value: model.FormatValue(float64(en.onoff)), At: now}))
+		e.emitMetric(catalog.TemplateEntity, en.key, en.entityID,
+			queue.Metric{Slug: catalog.AttrValue, Value: model.FormatValue(float64(en.onoff)), At: now})
 	}
+	e.commitOrLog()
 }
 
 // CheckUnavailable marks each entity that has been unavailable for 5
 // minutes or more. The mark carries the time when the entity became unavailable.
 func (e *Engine) CheckUnavailable(now time.Time) {
 	for _, en := range e.order {
-		if en.since.IsZero() || now.Sub(en.since) < unavailableAfter || en.avail == availFalse {
+		if en.since.IsZero() || now.Sub(en.since) < unavailableAfter || en.r.avail == availFalse {
 			continue
 		}
-		err := e.pushState(catalog.TemplateEntity, en.key, en.entityID, nil, map[string]bool{catalog.AttrAvailable: false}, en.since)
-		if err != nil {
-			e.logPushError(err)
-			continue
-		}
-		en.avail = availFalse
+		e.emitState(catalog.TemplateEntity, en.key, en.entityID, nil, map[string]bool{catalog.AttrAvailable: false}, en.since)
+		en.r.avail = availFalse
+		e.markDirty(en.rid)
 	}
+	e.commitOrLog()
 }
 
 // Heartbeat queues the health of the add-on on the site record. The runner
-// calls it after a flush that worked. It writes the time of the heartbeat,
-// the last error when it changed, and the queue depth and the number of dropped points when they matter.
+// calls it after a flush that worked. It writes the time of the heartbeat.
+// It writes the last error, in an item of its own, when the error changed.
+// It writes the queue depth and the number of dropped points when they matter.
 func (e *Engine) Heartbeat(now time.Time, queueDepth int, dropped uint64, lastErr string) {
 	key := model.SiteKey(e.o.SiteID)
-	attrs := map[string]string{catalog.AttrLastSeenAt: now.UTC().Format(time.RFC3339)}
+	e.emitState(catalog.TemplateSite, key, "site", map[string]string{catalog.AttrLastSeenAt: now.UTC().Format(time.RFC3339)}, nil, now)
 	if lastErr != e.lastErr {
-		attrs[catalog.AttrLastError] = lastErr
+		e.emitState(catalog.TemplateSite, key, "site", map[string]string{catalog.AttrLastError: lastErr}, nil, now)
 		e.lastErr = lastErr
+		if r := e.recs[recordID(catalog.TemplateSite, key)]; r != nil {
+			r.lastErr = lastErr
+			e.markDirty(recordID(catalog.TemplateSite, key))
+		}
 	}
-	e.logPushError(e.pushState(catalog.TemplateSite, key, "site", attrs, nil, now))
 	nonZero := queueDepth != 0 || dropped != 0
 	if nonZero || e.nonZero {
-		e.logPushError(e.pushMetric(catalog.TemplateSite, key, "site",
+		e.emitMetric(catalog.TemplateSite, key, "site",
 			queue.Metric{Slug: catalog.AttrQueueDepth, Value: model.FormatValue(float64(queueDepth)), At: now},
-			queue.Metric{Slug: catalog.AttrDroppedPoints, Value: model.FormatValue(float64(dropped)), At: now}))
+			queue.Metric{Slug: catalog.AttrDroppedPoints, Value: model.FormatValue(float64(dropped)), At: now})
 	}
 	e.nonZero = nonZero
+	e.commitOrLog()
 }
 
 // PlanLine is one record that a snapshot gives.
@@ -621,8 +790,8 @@ func Plan(o Options, snap hass.Snapshot, sample time.Duration) (lines []PlanLine
 	return lines, len(e.order), e.EstimatePointsPerMonth(sample)
 }
 
-// SelectedCount returns the number of entities that the last sync selected.
-func (e *Engine) SelectedCount() int { return len(e.order) }
+// SelectedCount returns the number of entities that the last sync selected. It is safe to call from any goroutine.
+func (e *Engine) SelectedCount() int { return int(e.selected.Load()) }
 
 // EstimatePointsPerMonth estimates the metric points that the selection
 // makes in 30 days: each numeric series once for each sample, each on/off

@@ -2,12 +2,16 @@ package cli
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log/slog"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/omnismith-apps/go-kit/omni"
@@ -86,33 +90,78 @@ func runRun(ctx context.Context, args []string, stdout, stderr io.Writer, getenv
 		return fail(stderr, err)
 	}
 	defer func() { _ = q.Close() }()
+	// The memory of the queue file belongs to one project. Another project starts with an empty memory.
+	reset, err := q.BindScope(scope(cfg))
+	if err != nil {
+		return fail(stderr, err)
+	}
+	if reset {
+		log.Info("the Omnismith project changed: the add-on forgets what it knew about the records")
+	}
 	c, err := newClient(cfg, Version)
 	if err != nil {
 		return fail(stderr, err)
 	}
-	log.Info("ha-bridge starts", "version", Version, "mode", modeName(cfg.Mode), "sample_interval", cfg.SampleInterval, "flush_interval", cfg.FlushInterval)
-	if err := ensureSchema(ctx, c, log); err != nil {
-		if ctx.Err() != nil {
-			return ExitOK
-		}
-		return fail(stderr, err)
-	}
-	ids := publish.NewIDs()
-	eng := engine.New(engine.Options{
-		SiteID: siteID, SiteName: cfg.SiteName, AddonVersion: Version, Rules: rules,
-		Queue: q, IDs: ids, Reader: c, Log: log,
-	})
-	err = engine.Run(ctx, engine.RunnerOptions{
-		Engine: eng, Client: hass.Dial(ctx, cfg.HAURL, cfg.HAToken, log), Publisher: publish.New(q, c, ids, log), Queue: q,
-		SampleInterval: cfg.SampleInterval, FlushInterval: cfg.FlushInterval, Log: log,
-	})
-	if errors.Is(err, hass.ErrAuth) {
-		err = fmt.Errorf("check %s: %w", config.EnvHAToken, err)
-	}
+	ids, err := publish.NewStoredIDs(q)
 	if err != nil {
 		return fail(stderr, err)
 	}
-	return ExitOK
+	log.Info("ha-bridge starts", "version", Version, "mode", modeName(cfg.Mode), "sample_interval", cfg.SampleInterval, "flush_interval", cfg.FlushInterval)
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	// The runner reads Home Assistant and queues from the start. The publisher waits for the schema check.
+	// The check runs in the background and tries again while Omnismith does not answer.
+	var ready atomic.Bool
+	schemaDone := make(chan error, 1)
+	go func() {
+		err := ensureSchema(ctx, c, log)
+		if err == nil {
+			ready.Store(true)
+		}
+		schemaDone <- err
+	}()
+	eng := engine.New(engine.Options{
+		SiteID: siteID, SiteName: cfg.SiteName, AddonVersion: Version, Rules: rules,
+		Queue: q, IDs: ids, Reader: c, Memory: q, Log: log,
+	})
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- engine.Run(ctx, engine.RunnerOptions{
+			Engine: eng, Client: hass.Dial(ctx, cfg.HAURL, cfg.HAToken, log), Publisher: publish.New(q, c, ids, log), Queue: q,
+			SampleInterval: cfg.SampleInterval, FlushInterval: cfg.FlushInterval, Ready: ready.Load, Log: log,
+		})
+	}()
+	for {
+		select {
+		case err := <-schemaDone:
+			schemaDone = nil // a nil channel blocks forever: the check ends once
+			if err != nil && ctx.Err() == nil {
+				// A conflict or a refused token: no retry can fix it.
+				cancel()
+				<-runDone
+				return fail(stderr, err)
+			}
+		case err := <-runDone:
+			cancel()
+			if schemaDone != nil {
+				<-schemaDone // the check ends at once: its context is done. Wait, so that it writes no log line after the return.
+			}
+			if errors.Is(err, hass.ErrAuth) {
+				err = fmt.Errorf("check %s: %w", config.EnvHAToken, err)
+			}
+			if err != nil {
+				return fail(stderr, err)
+			}
+			return ExitOK
+		}
+	}
+}
+
+// scope identifies the Omnismith project that the add-on writes to. It is a hash, so that the memory file holds no project id.
+func scope(cfg config.Config) string {
+	sum := sha256.Sum256([]byte(strings.TrimRight(cfg.BaseURL, "/") + "\n" + cfg.ProjectID))
+	return hex.EncodeToString(sum[:])
 }
 
 func modeName(m config.Mode) string {
@@ -134,7 +183,7 @@ func ensureSchema(ctx context.Context, c *omni.Client, log *slog.Logger) error {
 		}
 		var ce *schema.ConflictError
 		var api *omni.APIError
-		if ctx.Err() != nil || errors.As(err, &ce) || (errors.As(err, &api) && api.Status < 500 && api.Status != 429) {
+		if ctx.Err() != nil || errors.As(err, &ce) || (errors.As(err, &api) && api.Status < 500 && api.Status != 429 && api.Status != 408) {
 			return err
 		}
 		log.Warn("cannot check the schema in Omnismith yet", "error", err, "retry_in", wait)

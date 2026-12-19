@@ -325,3 +325,165 @@ func toString(v any) string {
 	}
 	return ""
 }
+
+// motionChanges makes three changes of the motion sensor with times in the past.
+func motionChanges() []struct {
+	state string
+	at    time.Time
+} {
+	base := time.Now().UTC().Add(-10 * time.Second).Truncate(time.Microsecond)
+	return []struct {
+		state string
+		at    time.Time
+	}{{"on", base.Add(1 * time.Second)}, {"off", base.Add(1*time.Second + 200*time.Millisecond)}, {"on", base.Add(2 * time.Second)}}
+}
+
+// seenValues lists the values of the points of a record that have one of the times.
+func (s *system) seenValues(t *testing.T, key string, times []time.Time) []string {
+	t.Helper()
+	var seen []string
+	for _, o := range s.points(key) {
+		ts := parseTime(t, o.UpdatedAt)
+		for _, want := range times {
+			if ts.Equal(want) {
+				seen = append(seen, o.Value)
+			}
+		}
+	}
+	return seen
+}
+
+func (s *system) assertOneRecordForEachKey(t *testing.T, want int) {
+	t.Helper()
+	keys := map[string]int{}
+	for _, e := range s.omni.Entities() {
+		keys[e.TemplateSlug+"|"+e.ExternalKey]++
+	}
+	if len(keys) != want {
+		t.Errorf("records = %d, want %d", len(keys), want)
+	}
+	for k, n := range keys {
+		if n != 1 {
+			t.Errorf("%d records for %s", n, k)
+		}
+	}
+}
+
+// The add-on starts while Omnismith does not answer. It must collect from the first minute.
+func TestEndToEnd_StartWhileOmnismithIsDown(t *testing.T) {
+	s := newSystem(t, "")
+	s.outage.Store(true)
+	s.start(s.ha.URL, haToken)
+	s.waitFor("the first sync", func() bool { return s.eng.SelectedCount() == 13 })
+	if got := s.eng.Unchecked(); got != 19 {
+		t.Fatalf("Unchecked = %d, want 19", got)
+	}
+	outageStart := time.Now().UTC()
+	motion := entityKey(t, s.snap, "binary_sensor.garage_motion")
+	kitchen := entityKey(t, s.snap, "sensor.kitchen_temperature")
+	changes := motionChanges()
+	var times []time.Time
+	for _, c := range changes {
+		s.ha.Change("binary_sensor.garage_motion", c.state, c.at)
+		times = append(times, c.at)
+	}
+	modeAt := time.Now().UTC().Add(-5 * time.Second).Truncate(time.Microsecond)
+	s.ha.Change("climate.kitchen_thermostat", "off", modeAt)
+	s.waitFor("the changes in the queue", func() bool {
+		items, _ := s.q.Peek(100000)
+		var n int
+		for _, it := range items {
+			if it.Kind == queue.KindMetric && it.Key == motion && len(it.Metrics) == 1 && it.Metrics[0].At.Equal(changes[2].at) {
+				n++
+			}
+		}
+		return n == 1
+	})
+	time.Sleep(150 * time.Millisecond) // samples pile up
+	if got := len(s.omni.Entities()); got != 0 {
+		t.Fatalf("%d records in Omnismith during the outage", got)
+	}
+	outageEnd := time.Now().UTC()
+	s.outage.Store(false)
+
+	s.waitFor("19 records", func() bool { return len(s.omni.Entities()) == 19 })
+	s.waitFor("the points of the outage", func() bool { return slices.Equal(s.seenValues(t, motion, times), []string{"1", "0", "1"}) })
+	climate := s.entityByKey(entityKey(t, s.snap, "climate.kitchen_thermostat"))
+	s.waitFor("the mode with its time", func() bool {
+		for _, w := range s.omni.EntityHistory(climate.ID) {
+			if w.Slug == catalog.AttrState && w.Value == "off" && w.UpdatedAt != "" && parseTime(t, w.UpdatedAt).Equal(modeAt) {
+				return true
+			}
+		}
+		return false
+	})
+	s.waitFor("samples of the outage", func() bool {
+		var n int
+		for _, o := range s.points(kitchen) {
+			if ts := parseTime(t, o.UpdatedAt); ts.After(outageStart) && ts.Before(outageEnd) {
+				n++
+			}
+		}
+		return n >= 2
+	})
+	s.waitFor("the recheck", func() bool { return s.eng.Unchecked() == 0 })
+	time.Sleep(100 * time.Millisecond)
+	s.assertOneRecordForEachKey(t, 19)
+	if s.q.Dropped() != 0 {
+		t.Errorf("Dropped = %d, want 0", s.q.Dropped())
+	}
+	_ = s.stop()
+}
+
+// A restart while Omnismith is down uses the memory of the last run: no record is unknown.
+func TestEndToEnd_RestartWhileOmnismithIsDownUsesTheStoredMemory(t *testing.T) {
+	s := newSystem(t, "")
+	s.start(s.ha.URL, haToken)
+	s.waitFor("19 records", func() bool { return len(s.omni.Entities()) == 19 })
+	s.waitFor("a drained queue", func() bool { return s.q.Len() == 0 })
+
+	s.outage.Store(true)
+	s.restart()
+	s.waitFor("the sync after the restart", func() bool { return s.eng.SelectedCount() == 13 })
+	if got := s.eng.Unchecked(); got != 0 {
+		t.Fatalf("Unchecked = %d: the memory must give every record", got)
+	}
+	motion := entityKey(t, s.snap, "binary_sensor.garage_motion")
+	changes := motionChanges()
+	var times []time.Time
+	for _, c := range changes {
+		s.ha.Change("binary_sensor.garage_motion", c.state, c.at)
+		times = append(times, c.at)
+	}
+	s.waitFor("the changes in the queue", func() bool {
+		items, _ := s.q.Peek(100000)
+		for _, it := range items {
+			if it.Kind == queue.KindRecord {
+				t.Errorf("a record was queued after the restart: %+v", it)
+			}
+		}
+		var n int
+		for _, it := range items {
+			if it.Kind == queue.KindMetric && it.Key == motion && len(it.Metrics) == 1 && it.Metrics[0].At.Equal(changes[2].at) {
+				n++
+			}
+		}
+		return n == 1
+	})
+	s.omni.ResetRequests()
+	s.outage.Store(false)
+	s.waitFor("the points of the outage", func() bool { return slices.Equal(s.seenValues(t, motion, times), []string{"1", "0", "1"}) })
+	for _, r := range s.omni.Requests() {
+		if r.Method == "PUT" || (r.Method == "POST" && r.Path == "/entities/batch") {
+			t.Errorf("records were written again: %s %s", r.Method, r.Path)
+		}
+		if r.Method == "GET" && strings.Contains(r.Path, "by-key") {
+			t.Errorf("a record was looked up by key: the ids come from the memory: %s", r.Path)
+		}
+	}
+	s.assertOneRecordForEachKey(t, 19)
+	if s.q.Dropped() != 0 {
+		t.Errorf("Dropped = %d, want 0", s.q.Dropped())
+	}
+	_ = s.stop()
+}

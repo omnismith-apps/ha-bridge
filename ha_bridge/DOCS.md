@@ -17,7 +17,7 @@ It writes the data in these ways:
 - A state with text (the mode of a thermostat, for example) becomes a value of the record. The add-on writes it when it changes.
 - An entity that stays unavailable for 5 minutes or more gets the value "available = false". The value goes back to true when the entity comes back.
 
-The add-on keeps every write on disk until Omnismith accepts it. When the internet link is down, the data waits and goes out later with its original times.
+The add-on keeps every write on disk until Omnismith accepts it. When the internet link is down, the data waits and goes out later with its original times. This also holds at the start: after a power cut, the add-on can start before the internet link works. It then reads Home Assistant at once and keeps the data on disk. It sends the data when Omnismith answers again.
 
 ## Selection of entities
 

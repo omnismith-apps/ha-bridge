@@ -308,3 +308,109 @@ func TestQueue_LabelSurvivesReopen(t *testing.T) {
 		t.Fatalf("items = %+v", got)
 	}
 }
+
+func TestQueue_PushManyKeepsTheOrderAndAssignsSequenceNumbers(t *testing.T) {
+	q := open(t, filepath.Join(t.TempDir(), "q.db"), 100)
+	at := time.Now()
+	if err := q.PushMany([]queue.Item{record("a"), metric("b", "1", at), record("c")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.PushMany(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Push(record("d")); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := q.Peek(10)
+	if want := []string{"a", "b", "c", "d"}; !reflect.DeepEqual(keys(got), want) || q.Len() != 4 {
+		t.Fatalf("items = %v, Len = %d", keys(got), q.Len())
+	}
+	for i := 1; i < len(got); i++ {
+		if got[i].Seq <= got[i-1].Seq {
+			t.Fatalf("sequence numbers = %d, %d", got[i-1].Seq, got[i].Seq)
+		}
+	}
+}
+
+func TestQueue_PushManyAppliesTheLimitToEachItem(t *testing.T) {
+	q := open(t, filepath.Join(t.TempDir(), "q.db"), 3)
+	at := time.Now()
+	if err := q.PushMany([]queue.Item{record("rec"), metric("m1", "1", at), metric("m2", "2", at), metric("m3", "3", at), metric("m4", "4", at)}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := q.Peek(10)
+	if want := []string{"rec", "m3", "m4"}; !reflect.DeepEqual(keys(got), want) {
+		t.Fatalf("items = %v, want %v", keys(got), want)
+	}
+	if q.Dropped() != 2 || q.Len() != 3 {
+		t.Fatalf("Dropped = %d, Len = %d", q.Dropped(), q.Len())
+	}
+}
+
+func TestQueue_MemorySurvivesReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "q.db")
+	q, _ := queue.Open(path, 10)
+	if got, err := q.LoadMemory("engine"); err != nil || len(got) != 0 {
+		t.Fatalf("an empty memory: %v, %v", got, err)
+	}
+	if err := q.PutMemory("engine", map[string][]byte{"a": []byte("1"), "b": []byte("2")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.PutMemory("engine", map[string][]byte{"b": []byte("3")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.PutMemory("ids", map[string][]byte{"a": []byte("x")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.PutMemory("ids", nil); err != nil {
+		t.Fatal(err)
+	}
+	_ = q.Close()
+	q = open(t, path, 10)
+	engine, err := q.LoadMemory("engine")
+	if err != nil || string(engine["a"]) != "1" || string(engine["b"]) != "3" || len(engine) != 2 {
+		t.Fatalf("engine memory = %v, %v", engine, err)
+	}
+	ids, _ := q.LoadMemory("ids")
+	if string(ids["a"]) != "x" || len(ids) != 1 {
+		t.Fatalf("ids = %v", ids)
+	}
+	// The memory is not a queue item.
+	if q.Len() != 0 {
+		t.Errorf("Len = %d", q.Len())
+	}
+}
+
+func TestQueue_BindScopeClearsTheMemoryWhenTheProjectChanges(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "q.db")
+	q, _ := queue.Open(path, 10)
+	if reset, err := q.BindScope("project-a"); err != nil || reset {
+		t.Fatalf("first bind: reset = %v, err = %v", reset, err)
+	}
+	_ = q.PutMemory("engine", map[string][]byte{"a": []byte("1")})
+	_ = q.Push(record("waiting"))
+	_ = q.Close()
+
+	q = open(t, path, 10)
+	if reset, err := q.BindScope("project-a"); err != nil || reset {
+		t.Fatalf("same scope: reset = %v, err = %v", reset, err)
+	}
+	if got, _ := q.LoadMemory("engine"); len(got) != 1 {
+		t.Fatalf("the memory of the same project must stay: %v", got)
+	}
+	reset, err := q.BindScope("project-b")
+	if err != nil || !reset {
+		t.Fatalf("new scope: reset = %v, err = %v", reset, err)
+	}
+	if got, _ := q.LoadMemory("engine"); len(got) != 0 {
+		t.Fatalf("the memory of another project must go: %v", got)
+	}
+	if q.Len() != 1 {
+		t.Errorf("the queued items stay: Len = %d", q.Len())
+	}
+	_ = q.Close()
+	q = open(t, path, 10)
+	if reset, _ := q.BindScope("project-b"); reset {
+		t.Error("the new scope must be stored")
+	}
+}

@@ -67,7 +67,9 @@ var (
 	bucketItems   = []byte("items")   // key: Seq, value: the item as JSON
 	bucketMetrics = []byte("metrics") // key: Seq of each KindMetric item, to find the oldest one fast
 	bucketMeta    = []byte("meta")
+	bucketMemory  = []byte("memory") // holds one nested bucket for each memory name
 	keyDropped    = []byte("dropped")
+	keyScope      = []byte("scope")
 )
 
 // lockTimeout is how long Open waits for the file lock.
@@ -94,7 +96,7 @@ func Open(path string, maxItems int) (*Queue, error) {
 	}
 	q := &Queue{db: db, maxItems: maxItems}
 	err = db.Update(func(tx *bolt.Tx) error {
-		for _, name := range [][]byte{bucketItems, bucketMetrics, bucketMeta} {
+		for _, name := range [][]byte{bucketItems, bucketMetrics, bucketMeta, bucketMemory} {
 			if _, err := tx.CreateBucketIfNotExists(name); err != nil {
 				return err
 			}
@@ -149,41 +151,53 @@ func (q *Queue) AddDropped(n uint64) error {
 // Push adds an item at the end and sets its Seq. When the queue is full, it
 // first removes the oldest KindMetric item and counts it as dropped. When
 // the queue has no metric item, it removes the oldest item of any kind.
-func (q *Queue) Push(it Item) error {
+func (q *Queue) Push(it Item) error { return q.PushMany([]Item{it}) }
+
+// PushMany adds the items at the end, in the order of the slice, in one
+// transaction. The limit of the queue applies to each item, as in Push.
+func (q *Queue) PushMany(items []Item) error {
+	if len(items) == 0 {
+		return nil
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	n, dropped := q.n, q.dropped
 	err := q.db.Update(func(tx *bolt.Tx) error {
-		items, metrics := tx.Bucket(bucketItems), tx.Bucket(bucketMetrics)
-		if n >= q.maxItems {
-			weight, err := evictOldest(items, metrics)
+		n, dropped = q.n, q.dropped
+		itemsB, metricsB := tx.Bucket(bucketItems), tx.Bucket(bucketMetrics)
+		evicted := false
+		for _, it := range items {
+			if n >= q.maxItems {
+				weight, err := evictOldest(itemsB, metricsB)
+				if err != nil {
+					return err
+				}
+				n--
+				dropped += uint64(weight) //nolint:gosec // the weight is 1 or more
+				evicted = true
+			}
+			seq, err := itemsB.NextSequence()
 			if err != nil {
 				return err
 			}
-			n--
-			dropped += uint64(weight) //nolint:gosec // the weight is 1 or more
-			if err := putUint64(tx.Bucket(bucketMeta), keyDropped, dropped); err != nil {
+			it.Seq = seq
+			raw, err := json.Marshal(it)
+			if err != nil {
 				return err
 			}
-		}
-		seq, err := items.NextSequence()
-		if err != nil {
-			return err
-		}
-		it.Seq = seq
-		raw, err := json.Marshal(it)
-		if err != nil {
-			return err
-		}
-		if err := items.Put(seqKey(seq), raw); err != nil {
-			return err
-		}
-		if it.Kind == KindMetric {
-			if err := metrics.Put(seqKey(seq), nil); err != nil {
+			if err := itemsB.Put(seqKey(seq), raw); err != nil {
 				return err
 			}
+			if it.Kind == KindMetric {
+				if err := metricsB.Put(seqKey(seq), nil); err != nil {
+					return err
+				}
+			}
+			n++
 		}
-		n++
+		if evicted {
+			return putUint64(tx.Bucket(bucketMeta), keyDropped, dropped)
+		}
 		return nil
 	})
 	if err != nil {
@@ -191,6 +205,84 @@ func (q *Queue) Push(it Item) error {
 	}
 	q.n, q.dropped = n, dropped
 	return nil
+}
+
+// Memory stores small values that must survive a restart, in named groups.
+// *Queue satisfies it. The engine keeps what it knows about the records
+// there, and the publisher keeps the ids of the records.
+type Memory interface {
+	// LoadMemory returns every value of a group. An unknown group is empty.
+	LoadMemory(group string) (map[string][]byte, error)
+	// PutMemory sets values of a group. The values that it does not name stay.
+	PutMemory(group string, values map[string][]byte) error
+}
+
+var _ Memory = (*Queue)(nil)
+
+// LoadMemory returns every value of a group of the memory.
+func (q *Queue) LoadMemory(group string) (map[string][]byte, error) {
+	out := map[string][]byte{}
+	err := q.db.View(func(tx *bolt.Tx) error {
+		g := tx.Bucket(bucketMemory).Bucket([]byte(group))
+		if g == nil {
+			return nil
+		}
+		return g.ForEach(func(k, v []byte) error {
+			out[string(k)] = append([]byte(nil), v...)
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, fmt.Errorf("read the memory: %w", err)
+	}
+	return out, nil
+}
+
+// PutMemory sets values of a group of the memory in one transaction.
+func (q *Queue) PutMemory(group string, values map[string][]byte) error {
+	if len(values) == 0 {
+		return nil
+	}
+	err := q.db.Update(func(tx *bolt.Tx) error {
+		g, err := tx.Bucket(bucketMemory).CreateBucketIfNotExists([]byte(group))
+		if err != nil {
+			return err
+		}
+		for k, v := range values {
+			if err := g.Put([]byte(k), v); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("save the memory: %w", err)
+	}
+	return nil
+}
+
+// BindScope ties the memory to a scope, for example a hash of the Omnismith
+// address and project. When the scope differs from the stored one, the memory
+// belongs to another project: BindScope clears it and returns true. The queued
+// items stay.
+func (q *Queue) BindScope(scope string) (reset bool, err error) {
+	err = q.db.Update(func(tx *bolt.Tx) error {
+		meta := tx.Bucket(bucketMeta)
+		if old := meta.Get(keyScope); old != nil && string(old) != scope {
+			if err := tx.DeleteBucket(bucketMemory); err != nil {
+				return err
+			}
+			if _, err := tx.CreateBucket(bucketMemory); err != nil {
+				return err
+			}
+			reset = true
+		}
+		return meta.Put(keyScope, []byte(scope))
+	})
+	if err != nil {
+		return false, fmt.Errorf("bind the memory to the project: %w", err)
+	}
+	return reset, nil
 }
 
 // evictOldest removes the oldest metric item, or the oldest item when there

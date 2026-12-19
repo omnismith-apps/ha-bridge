@@ -739,3 +739,67 @@ func TestPublisher_AnOutageIsNotAStall(t *testing.T) {
 		}
 	}
 }
+
+func TestStoredIDs_SurviveARestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "q.db")
+	q, err := queue.Open(path, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, err := publish.NewStoredIDs(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids.SetID("t", "k1", "id-1")
+	ids.SetID("t", "k2", "id-2")
+	ids.SetID("t", "k2", "") // a removed id stays removed
+	if id, ok := ids.ID("t", "k1"); !ok || id != "id-1" {
+		t.Fatalf("got %q %v", id, ok)
+	}
+	_ = q.Close()
+
+	q, err = queue.Open(path, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = q.Close() }()
+	again, err := publish.NewStoredIDs(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id, ok := again.ID("t", "k1"); !ok || id != "id-1" {
+		t.Fatalf("after a restart: %q %v", id, ok)
+	}
+	if _, ok := again.ID("t", "k2"); ok {
+		t.Fatal("a removed id came back")
+	}
+}
+
+// A start without a network needs no lookup of a record that the add-on knew before.
+func TestPublisher_UsesStoredIDsWithoutALookup(t *testing.T) {
+	e := newEnv(t)
+	ids, err := publish.NewStoredIDs(e.q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p1 := publish.New(e.q, e.c, ids, quiet())
+	e.push(t, record(keyA))
+	if _, err := p1.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ids2, err := publish.NewStoredIDs(e.q) // a new process
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2 := publish.New(e.q, e.c, ids2, quiet())
+	e.push(t, points(keyA, "5"))
+	e.srv.ResetRequests()
+	if st, err := p2.Flush(context.Background()); err != nil || st.Sent != 1 {
+		t.Fatalf("stats = %+v, err = %v", st, err)
+	}
+	for _, r := range e.srv.Requests() {
+		if r.Method == "GET" {
+			t.Errorf("a lookup was sent: %s %s", r.Method, r.Path)
+		}
+	}
+}

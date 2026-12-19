@@ -65,6 +65,39 @@ func (c *idCache) SetID(template, key, id string) {
 	c.m[template+"\x00"+key] = id
 }
 
+// idGroup is the group of the queue memory that holds the ids of the records.
+const idGroup = "ids"
+
+type storedIDs struct {
+	idCache
+	mem queue.Memory
+}
+
+// NewStoredIDs makes an id cache that also keeps the ids in the memory of the
+// queue file. After a restart the cache has the ids that it had before, so
+// that the publisher needs no lookup of a known record. This matters when the
+// network is not there yet.
+func NewStoredIDs(mem queue.Memory) (IDs, error) {
+	stored, err := mem.LoadMemory(idGroup)
+	if err != nil {
+		return nil, err
+	}
+	c := &storedIDs{idCache: idCache{m: make(map[string]string, len(stored))}, mem: mem}
+	for k, v := range stored {
+		if len(v) > 0 {
+			c.m[k] = string(v)
+		}
+	}
+	return c, nil
+}
+
+// SetID stores an id in the cache and in the memory. The memory is a help:
+// the publisher finds an id again by key, so an error of the memory is not an error of the caller.
+func (c *storedIDs) SetID(template, key, id string) {
+	c.idCache.SetID(template, key, id)
+	_ = c.mem.PutMemory(idGroup, map[string][]byte{template + "\x00" + key: []byte(id)})
+}
+
 // Stats is the result of one flush. Sent and Dropped count writes: a metric
 // point is one write.
 type Stats struct {

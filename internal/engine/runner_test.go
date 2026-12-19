@@ -39,6 +39,11 @@ type system struct {
 
 	// flusher replaces the publisher when it is set.
 	flusher engine.Flusher
+	// ready is the gate of the flush. When it is nil, the flush is always allowed.
+	ready func() bool
+	eng   *engine.Engine
+
+	queuePath string
 
 	// outage makes every request to Omnismith fail with a 503, without a network round trip.
 	outage atomic.Bool
@@ -69,7 +74,7 @@ func fastTiming() engine.Timing {
 	return engine.Timing{
 		Resend: 40 * time.Millisecond, Unavailable: 10 * time.Millisecond, Heartbeat: 30 * time.Millisecond,
 		Debounce: 10 * time.Millisecond, FlushAfterSync: 5 * time.Millisecond, Pause: 300 * time.Millisecond,
-		SyncRetry: 20 * time.Millisecond, FlushMore: 5 * time.Millisecond,
+		SyncRetry: 20 * time.Millisecond, FlushMore: 5 * time.Millisecond, Recheck: 20 * time.Millisecond,
 	}
 }
 
@@ -96,12 +101,16 @@ func newSystem(t *testing.T, queuePath string) *system {
 	if queuePath == "" {
 		queuePath = filepath.Join(t.TempDir(), "queue.db")
 	}
+	s.queuePath = queuePath
 	s.q, err = queue.Open(queuePath, 100000)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = s.q.Close() })
-	s.ids = publish.NewIDs()
+	s.ids, err = publish.NewStoredIDs(s.q)
+	if err != nil {
+		t.Fatal(err)
+	}
 	return s
 }
 
@@ -115,7 +124,8 @@ func (s *system) startWith(haURL, token string, rules selection.Rules) {
 	s.cancel = cancel
 	s.t.Cleanup(cancel)
 	client := hass.Dial(ctx, haURL, token, quiet())
-	eng := engine.New(engine.Options{SiteID: siteID, AddonVersion: "0.1.0", Rules: rules, Queue: s.q, IDs: s.ids, Reader: s.c, Log: quiet()})
+	eng := engine.New(engine.Options{SiteID: siteID, AddonVersion: "0.1.0", Rules: rules, Queue: s.q, IDs: s.ids, Reader: s.c, Memory: s.q, Log: quiet()})
+	s.eng = eng
 	s.done = make(chan error, 1)
 	var flusher engine.Flusher = publish.New(s.q, s.c, s.ids, quiet())
 	if s.flusher != nil {
@@ -123,10 +133,31 @@ func (s *system) startWith(haURL, token string, rules selection.Rules) {
 	}
 	go func() {
 		s.done <- engine.Run(ctx, engine.RunnerOptions{
-			Engine: eng, Client: client, Publisher: flusher, Queue: s.q,
+			Engine: eng, Client: client, Publisher: flusher, Queue: s.q, Ready: s.ready,
 			SampleInterval: 25 * time.Millisecond, FlushInterval: 15 * time.Millisecond, Timing: fastTiming(), Log: quiet(),
 		})
 	}()
+}
+
+// restart stops the runner and starts a new one on the same queue file, like a restart of the add-on.
+func (s *system) restart() {
+	s.t.Helper()
+	if err := s.stop(); err != nil {
+		s.t.Fatal(err)
+	}
+	if err := s.q.Close(); err != nil {
+		s.t.Fatal(err)
+	}
+	q, err := queue.Open(s.queuePath, 100000)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	s.t.Cleanup(func() { _ = q.Close() })
+	s.q = q
+	if s.ids, err = publish.NewStoredIDs(q); err != nil {
+		s.t.Fatal(err)
+	}
+	s.start(s.ha.URL, haToken)
 }
 
 func (s *system) stop() error {
@@ -459,5 +490,41 @@ func TestRunner_ReportsAStalledQueueAndKeepsHeartbeatsBack(t *testing.T) {
 		}
 	}
 	mu.Unlock()
+	_ = s.stop()
+}
+
+func TestRunner_DoesNotFlushWhileTheSchemaIsNotReady(t *testing.T) {
+	s := newSystem(t, "")
+	var ready atomic.Bool
+	s.ready = ready.Load
+	s.omni.ResetRequests() // the setup of the test applied the schema
+	s.start(s.ha.URL, haToken)
+	// The runner works: it makes its sync and queues the records. It sends nothing.
+	s.waitFor("the queued records", func() bool { return s.q.Len() >= 19 })
+	time.Sleep(150 * time.Millisecond)
+	for _, r := range s.omni.Requests() {
+		if r.Method != "GET" {
+			t.Fatalf("a write before the schema was ready: %s %s", r.Method, r.Path)
+		}
+	}
+	ready.Store(true)
+	s.waitFor("the records", func() bool { return len(s.omni.Entities()) == 19 })
+	_ = s.stop()
+}
+
+func TestRunner_ReadsTheUncheckedRecordsAgainAfterTheFirstGoodFlush(t *testing.T) {
+	s := newSystem(t, "")
+	s.outage.Store(true)
+	s.start(s.ha.URL, haToken)
+	s.waitFor("the first sync", func() bool { return s.eng.SelectedCount() == 13 })
+	if got := s.eng.Unchecked(); got != 19 {
+		t.Fatalf("Unchecked = %d, want 19", got)
+	}
+	s.outage.Store(false)
+	s.waitFor("the records", func() bool { return len(s.omni.Entities()) == 19 })
+	s.waitFor("a recheck", func() bool { return s.eng.Unchecked() == 0 })
+	if got := len(s.omni.Entities()); got != 19 {
+		t.Errorf("records = %d, want 19: the recheck must not make duplicates", got)
+	}
 	_ = s.stop()
 }

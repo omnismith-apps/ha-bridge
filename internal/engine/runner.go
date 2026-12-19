@@ -40,6 +40,8 @@ type Timing struct {
 	Pause time.Duration
 	// SyncRetry is the wait after a sync that failed. Default 30 seconds.
 	SyncRetry time.Duration
+	// Recheck is the least time between two reads of the records that the engine queued without a read. Default 10 minutes.
+	Recheck time.Duration
 	// FlushMore is the wait before the next flush when a flush ended at its limit and the queue holds more. Default 1 second.
 	FlushMore time.Duration
 }
@@ -58,6 +60,7 @@ func (t Timing) withDefaults() Timing {
 	def(&t.Pause, 15*time.Minute)
 	def(&t.SyncRetry, 30*time.Second)
 	def(&t.FlushMore, time.Second)
+	def(&t.Recheck, 10*time.Minute)
 	return t
 }
 
@@ -71,8 +74,11 @@ type RunnerOptions struct {
 	SampleInterval time.Duration
 	// FlushInterval is the time between two flushes of the queue.
 	FlushInterval time.Duration
-	Timing        Timing
-	Log           *slog.Logger
+	// Ready tells whether the publisher may flush. It can be nil. The runner reads Home Assistant, queues
+	// and samples before Ready is true. It sends nothing before. The schema check sets it.
+	Ready  func() bool
+	Timing Timing
+	Log    *slog.Logger
 }
 
 const (
@@ -99,6 +105,8 @@ type runner struct {
 	errAt       time.Time
 	lastLogged  string
 	lastLogAt   time.Time
+	lastRecheck time.Time
+	recheck     bool
 }
 
 // Run connects to Home Assistant and drives the engine until ctx ends. One
@@ -186,13 +194,9 @@ func (r *runner) run(ctx context.Context) error {
 				r.o.Engine.CheckUnavailable(time.Now())
 			}
 		case <-flushTick.C:
-			if r.flush(ctx) {
-				flushSoon.Reset(r.timing.FlushMore)
-			}
+			r.flushAndSchedule(ctx, flushSoon, debounce)
 		case <-flushSoon.C:
-			if r.flush(ctx) {
-				flushSoon.Reset(r.timing.FlushMore)
-			}
+			r.flushAndSchedule(ctx, flushSoon, debounce)
 		case <-heartbeat.C:
 			r.heartbeat()
 		}
@@ -220,11 +224,23 @@ func (r *runner) sync(ctx context.Context) bool {
 	return true
 }
 
-// flush drains the queue, unless a quota pause is on. It tells whether the
+// flushAndSchedule flushes. It sets the timer for the next flush when the queue holds more. It sets
+// the timer of a sync when the engine has records that it did not check and a flush worked.
+func (r *runner) flushAndSchedule(ctx context.Context, flushSoon, sync *time.Timer) {
+	if r.flush(ctx) {
+		flushSoon.Reset(r.timing.FlushMore)
+	}
+	if r.recheck {
+		r.recheck = false
+		sync.Reset(r.timing.Debounce)
+	}
+}
+
+// flush drains the queue, unless a quota pause is on or the schema is not ready. It tells whether the
 // queue holds more and the next flush must come soon.
 func (r *runner) flush(ctx context.Context) (more bool) {
 	now := time.Now()
-	if now.Before(r.pausedUntil) {
+	if now.Before(r.pausedUntil) || !r.ready() {
 		return false
 	}
 	stats, err := r.o.Publisher.Flush(ctx)
@@ -257,10 +273,15 @@ func (r *runner) flush(ctx context.Context) (more bool) {
 			r.lastLogged = ""
 		}
 		r.lastFlushOK = true
+		if r.o.Engine.Unchecked() > 0 && now.Sub(r.lastRecheck) >= r.timing.Recheck {
+			r.lastRecheck, r.recheck = now, true
+		}
 		return stats.Limited
 	}
 	return false
 }
+
+func (r *runner) ready() bool { return r.o.Ready == nil || r.o.Ready() }
 
 // problemText tells about a stall when the flushes end at the same item
 // again and again. Otherwise it returns the fallback.
@@ -305,7 +326,7 @@ func (r *runner) recordError(msg string) {
 
 // shutdown makes one last flush, so that a restart does not leave writes in the queue that the network could take now.
 func (r *runner) shutdown() {
-	if time.Now().Before(r.pausedUntil) {
+	if time.Now().Before(r.pausedUntil) || !r.ready() {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownFlush)

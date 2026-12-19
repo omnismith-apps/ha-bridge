@@ -3,10 +3,16 @@ package cli_test
 import (
 	"bytes"
 	"context"
+	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -378,4 +384,144 @@ func TestCLI_RunRetriesTheSchemaCheckWhenOmnismithIsUnreachable(t *testing.T) {
 	}
 	cancel()
 	<-done
+}
+
+// syncBuffer is a log buffer that two goroutines can use.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// The add-on starts while Omnismith does not answer, for example after a power cut at a remote
+// site. It must read Home Assistant and queue the data at once, and send it when Omnismith is back.
+func TestCLI_RunCollectsWhileOmnismithIsDownAndSendsAfterwards(t *testing.T) {
+	f := newFixture(t)
+	target, err := url.Parse(f.omni.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	var down atomic.Bool
+	down.Store(true)
+	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if down.Load() {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, `{"title":"Service Unavailable","status":503}`)
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	defer front.Close()
+	f.env["OMNISMITH_BASE_URL"] = front.URL
+	cli.SetSchemaRetry(10 * time.Millisecond)
+	defer cli.SetSchemaRetry(0)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	logs := &syncBuffer{}
+	done := make(chan int, 1)
+	go func() {
+		done <- cli.Run(ctx, []string{"run"}, io.Discard, logs, func(k string) string { return f.env[k] })
+	}()
+	deadline := time.Now().Add(30 * time.Second)
+	for !strings.Contains(logs.String(), "ha-bridge is ready") {
+		if time.Now().After(deadline) {
+			t.Fatalf("the add-on did not start while Omnismith was down:\n%s", logs)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	base := time.Now().UTC().Add(-10 * time.Second).Truncate(time.Microsecond)
+	changes := []struct {
+		state string
+		at    time.Time
+	}{{"on", base}, {"off", base.Add(300 * time.Millisecond)}, {"on", base.Add(time.Second)}}
+	for _, c := range changes {
+		f.ha.Change("binary_sensor.garage_motion", c.state, c.at)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if len(f.omni.Templates()) != 0 || len(f.omni.Entities()) != 0 {
+		t.Fatal("Omnismith got data while it was down")
+	}
+	down.Store(false)
+
+	deadline = time.Now().Add(45 * time.Second)
+	for {
+		var motion []string
+		for _, e := range f.omni.Entities() {
+			if e.TemplateSlug != "ha_entity" || f.omni.EntityValues(e.ID)["ha_entity_id"] != "binary_sensor.garage_motion" {
+				continue
+			}
+			for _, o := range f.omni.EntityMetrics(e.ID)["ha_value"] {
+				ts, err := time.Parse(time.RFC3339Nano, o.UpdatedAt)
+				if err == nil && (ts.Equal(changes[0].at) || ts.Equal(changes[1].at) || ts.Equal(changes[2].at)) {
+					motion = append(motion, o.Value)
+				}
+			}
+		}
+		if len(f.omni.Entities()) == 19 && len(f.omni.Templates()) == 3 && strings.Join(motion, ",") == "1,0,1" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("after the outage: %d records, %d templates, motion points %v\n%s", len(f.omni.Entities()), len(f.omni.Templates()), motion, logs)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Errorf("exit code = %d, want 0", code)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("run did not stop")
+	}
+}
+
+// A project that the add-on did not use before gets its records. The memory of another project must not hide them.
+func TestCLI_RunForgetsTheMemoryWhenTheProjectChanges(t *testing.T) {
+	f := newFixture(t)
+	runUntil := func(wantRecords int, omniSrv *omnitest.Server) {
+		t.Helper()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan int, 1)
+		env := map[string]string{}
+		for k, v := range f.env {
+			env[k] = v
+		}
+		env["OMNISMITH_BASE_URL"] = omniSrv.URL
+		go func() {
+			done <- cli.Run(ctx, []string{"run"}, io.Discard, io.Discard, func(k string) string { return env[k] })
+		}()
+		deadline := time.Now().Add(30 * time.Second)
+		for len(omniSrv.Entities()) != wantRecords {
+			if time.Now().After(deadline) {
+				t.Fatalf("records = %d, want %d", len(omniSrv.Entities()), wantRecords)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		time.Sleep(200 * time.Millisecond)
+		cancel()
+		<-done
+	}
+	runUntil(19, f.omni)
+
+	// The same data folder, another Omnismith server: another project for the add-on.
+	other := omnitest.New()
+	defer other.Close()
+	runUntil(19, other)
 }

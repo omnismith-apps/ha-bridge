@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -157,8 +158,14 @@ func changeEvent(old, next hass.State) hass.Event {
 	return hass.Event{Type: hass.EventStateChanged, State: &hass.StateChange{EntityID: next.EntityID, Old: &old, New: &next}}
 }
 
-// emit sends a state change of an entity of the snapshot to the engine.
+// emit sends a state change of an entity of the snapshot to the engine of the env.
 func (en *env) emit(snap *hass.Snapshot, entityID, state string, changed time.Time, now time.Time) {
+	en.t.Helper()
+	en.emitTo(en.e, snap, entityID, state, changed, now)
+}
+
+// emitTo sends a state change of an entity of the snapshot to an engine.
+func (en *env) emitTo(e *engine.Engine, snap *hass.Snapshot, entityID, state string, changed time.Time, now time.Time) {
 	en.t.Helper()
 	for i := range snap.States {
 		if snap.States[i].EntityID != entityID {
@@ -168,7 +175,7 @@ func (en *env) emit(snap *hass.Snapshot, entityID, state string, changed time.Ti
 		next := old
 		next.State, next.LastChanged, next.LastUpdated = state, changed, changed
 		snap.States[i] = next
-		en.e.Handle(changeEvent(old, next), now)
+		e.Handle(changeEvent(old, next), now)
 		return
 	}
 	en.t.Fatalf("no state for %s", entityID)
@@ -985,33 +992,352 @@ func TestEngine_NeverSendsLocationData(t *testing.T) {
 	}
 }
 
-type failingReader struct{ err error }
+// failingReader answers every read with an error.
+type failingReader struct {
+	err   error
+	mu    sync.Mutex
+	calls int
+}
 
-func (f failingReader) EntityByKey(context.Context, string, string) (string, bool, error) {
+func (f *failingReader) EntityByKey(context.Context, string, string) (string, bool, error) {
+	f.mu.Lock()
+	f.calls++
+	f.mu.Unlock()
 	return "", false, f.err
 }
 
-func (f failingReader) EntityValues(context.Context, string, ...string) (map[string]string, error) {
+func (f *failingReader) EntityValues(context.Context, string, ...string) (map[string]string, error) {
+	f.mu.Lock()
+	f.calls++
+	f.mu.Unlock()
 	return nil, f.err
 }
 
-func TestEngine_SyncReturnsTheErrorOfTheReaderAndPushesNothing(t *testing.T) {
+func (f *failingReader) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+// countingReader counts the reads that the engine makes.
+type countingReader struct {
+	inner engine.Reader
+	mu    sync.Mutex
+	calls int
+}
+
+func (c *countingReader) EntityByKey(ctx context.Context, template, key string) (string, bool, error) {
+	c.mu.Lock()
+	c.calls++
+	c.mu.Unlock()
+	return c.inner.EntityByKey(ctx, template, key)
+}
+
+func (c *countingReader) EntityValues(ctx context.Context, id string, slugs ...string) (map[string]string, error) {
+	c.mu.Lock()
+	c.calls++
+	c.mu.Unlock()
+	return c.inner.EntityValues(ctx, id, slugs...)
+}
+
+func (c *countingReader) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.calls
+}
+
+var errNetwork = errors.New("dial tcp: connection refused")
+
+func (en *env) engineWith(reader engine.Reader, mem queue.Memory) *engine.Engine {
+	return engine.New(engine.Options{
+		SiteID: siteID, AddonVersion: "0.1.0", Queue: en.q, IDs: en.ids, Reader: reader, Memory: mem, Log: quiet(),
+	})
+}
+
+// A refused token is not an outage: the sync stops with the error and queues nothing.
+func TestEngine_SyncReturnsAPermanentErrorOfTheReaderAndPushesNothing(t *testing.T) {
 	en := newEnv(t, selection.Rules{})
-	boom := errors.New("boom")
-	e := engine.New(engine.Options{SiteID: siteID, AddonVersion: "0.1.0", Queue: en.q, IDs: en.ids, Reader: failingReader{boom}, Log: quiet()})
-	if err := e.Sync(context.Background(), snapshot(t), t0); !errors.Is(err, boom) {
-		t.Fatalf("error = %v, want boom", err)
+	denied := &omni.APIError{Status: 401, Title: "Unauthorized"}
+	e := en.engineWith(&failingReader{err: denied}, nil)
+	err := e.Sync(context.Background(), snapshot(t), t0)
+	var api *omni.APIError
+	if !errors.As(err, &api) || api.Status != 401 {
+		t.Fatalf("error = %v, want the 401", err)
 	}
 	if en.q.Len() != 0 {
 		t.Fatalf("the queue holds %d items", en.q.Len())
 	}
-	// A later sync with a working reader still creates everything.
-	en2 := en.newEngine(selection.Rules{})
-	if err := en2.Sync(context.Background(), snapshot(t), t0); err != nil {
+}
+
+func TestEngine_SyncStopsWhenTheContextEnds(t *testing.T) {
+	en := newEnv(t, selection.Rules{})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	e := en.engineWith(&failingReader{err: context.Canceled}, nil)
+	if err := e.Sync(ctx, snapshot(t), t0); !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+	if en.q.Len() != 0 {
+		t.Fatalf("the queue holds %d items", en.q.Len())
+	}
+}
+
+// Omnismith is down at the start. The engine still queues everything: the records, the states and the points.
+func TestEngine_StartsWithoutReadsWhenOmnismithIsDown(t *testing.T) {
+	for name, down := range map[string]error{
+		"network":      errNetwork,
+		"server error": &omni.APIError{Status: 503},
+		"rate limit":   &omni.APIError{Status: 429},
+	} {
+		t.Run(name, func(t *testing.T) {
+			en := newEnv(t, selection.Rules{})
+			e := en.engineWith(&failingReader{err: down}, nil)
+			snap := snapshot(t)
+			if err := e.Sync(context.Background(), snap, t0); err != nil {
+				t.Fatalf("a temporary error must not stop the sync: %v", err)
+			}
+			items := en.drain()
+			if got := len(ofKind(items, queue.KindRecord)); got != 19 {
+				t.Fatalf("records = %d, want 19: a record that cannot be checked is queued as new", got)
+			}
+			kitchen := find(items, queue.KindRecord, catalog.TemplateEntity, entityKey(t, snap, "sensor.kitchen_temperature"))
+			if kitchen == nil || kitchen.Attrs[catalog.AttrName] != "Kitchen Temperature" || kitchen.Refs[catalog.AttrSiteRef].Key != siteID || !kitchen.Bools[catalog.AttrAvailable] {
+				t.Errorf("kitchen record = %+v", kitchen)
+			}
+			if find(items, queue.KindState, catalog.TemplateEntity, entityKey(t, snap, "climate.kitchen_thermostat")) == nil {
+				t.Error("the state of the thermostat is missing")
+			}
+			if got := metricValues(items, entityKey(t, snap, "switch.kitchen_pump"), catalog.AttrValue); !slices.Equal(got, []string{"1"}) {
+				t.Errorf("first point of the pump = %v", got)
+			}
+			if e.Unchecked() != 19 || e.SelectedCount() != 13 {
+				t.Errorf("Unchecked = %d, SelectedCount = %d", e.Unchecked(), e.SelectedCount())
+			}
+			// Events, samples and the unavailable check work.
+			en.emitTo(e, &snap, "binary_sensor.garage_motion", "on", t0.Add(time.Second), t0.Add(time.Second))
+			e.Sample(t0.Add(time.Minute))
+			e.CheckUnavailable(t0)
+			got := en.drain()
+			if len(ofKind(got, queue.KindMetric)) != 1+6 || len(ofKind(got, queue.KindState)) != 1 {
+				t.Errorf("items after the start = %d metrics, %d states", len(ofKind(got, queue.KindMetric)), len(ofKind(got, queue.KindState)))
+			}
+		})
+	}
+}
+
+// switchReader reads through inner. It fails while err is set.
+type switchReader struct {
+	inner engine.Reader
+	mu    sync.Mutex
+	err   error
+}
+
+func (r *switchReader) setErr(err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.err = err
+}
+
+func (r *switchReader) failure() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.err
+}
+
+func (r *switchReader) EntityByKey(ctx context.Context, template, key string) (string, bool, error) {
+	if err := r.failure(); err != nil {
+		return "", false, err
+	}
+	return r.inner.EntityByKey(ctx, template, key)
+}
+
+func (r *switchReader) EntityValues(ctx context.Context, id string, slugs ...string) (map[string]string, error) {
+	if err := r.failure(); err != nil {
+		return nil, err
+	}
+	return r.inner.EntityValues(ctx, id, slugs...)
+}
+
+// After the records are written, the next sync reads them again and finds nothing to change.
+func TestEngine_RechecksTheRecordsThatItCouldNotRead(t *testing.T) {
+	en := newEnv(t, selection.Rules{})
+	snap := snapshot(t)
+	reader := &switchReader{inner: en.c, err: errNetwork}
+	e := en.engineWith(reader, nil)
+	if err := e.Sync(context.Background(), snap, t0); err != nil {
+		t.Fatal(err)
+	}
+	if e.Unchecked() != 19 {
+		t.Fatalf("Unchecked = %d, want 19", e.Unchecked())
+	}
+	en.publishAll() // the records are in Omnismith now
+
+	reader.setErr(nil)
+	if err := e.Sync(context.Background(), snap, t0.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if e.Unchecked() != 0 {
+		t.Fatalf("Unchecked after the recheck = %d, want 0", e.Unchecked())
+	}
+	items := en.drain()
+	if len(ofKind(items, queue.KindRecord)) != 0 || len(ofKind(items, queue.KindState)) != 0 {
+		t.Fatalf("the recheck wrote: %+v", items)
+	}
+}
+
+// When Omnismith answers but the records are not there yet, the engine does not queue them a second time.
+func TestEngine_ARecordThatIsNotThereYetStaysUncheckedAndIsNotQueuedAgain(t *testing.T) {
+	en := newEnv(t, selection.Rules{})
+	snap := snapshot(t)
+	reader := &switchReader{inner: en.c, err: errNetwork}
+	e := en.engineWith(reader, nil)
+	if err := e.Sync(context.Background(), snap, t0); err != nil {
 		t.Fatal(err)
 	}
 	if got := len(ofKind(en.drain(), queue.KindRecord)); got != 19 {
-		t.Errorf("records = %d", got)
+		t.Fatalf("records = %d", got)
+	}
+	reader.setErr(nil) // the items are not sent yet, so Omnismith has no record
+	if err := e.Sync(context.Background(), snap, t0.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(ofKind(en.drain(), queue.KindRecord)); got != 0 {
+		t.Fatalf("a second sync queued %d records", got)
+	}
+	if e.Unchecked() != 19 {
+		t.Fatalf("Unchecked = %d, want 19: the records are still not checked", e.Unchecked())
+	}
+}
+
+// A restart reads what the engine stored. It needs no read of Omnismith, so it works while Omnismith is down.
+func TestEngine_MemorySurvivesARestartAndNeedsNoRead(t *testing.T) {
+	en := newEnv(t, selection.Rules{})
+	snap := snapshot(t)
+	first := en.engineWith(en.c, en.q)
+	if err := first.Sync(context.Background(), snap, t0); err != nil {
+		t.Fatal(err)
+	}
+	en.publishAll()
+
+	// A new process. Omnismith is down.
+	down := &failingReader{err: errNetwork}
+	second := en.engineWith(down, en.q)
+	if err := second.Sync(context.Background(), snap, t0.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if down.count() != 0 {
+		t.Errorf("the restart made %d reads: it must use its memory", down.count())
+	}
+	if second.Unchecked() != 0 {
+		t.Errorf("Unchecked = %d", second.Unchecked())
+	}
+	items := en.drain()
+	if got := len(ofKind(items, queue.KindRecord)); got != 0 {
+		t.Errorf("a restart wrote %d records, want 0", got)
+	}
+	if got := len(ofKind(items, queue.KindState)); got != 0 {
+		t.Errorf("a restart wrote %d state updates, want 0", got)
+	}
+	// The engine works at once.
+	en.emitTo(second, &snap, "binary_sensor.garage_motion", "on", t0.Add(time.Hour+time.Second), t0.Add(time.Hour+time.Second))
+	second.Sample(t0.Add(time.Hour + time.Minute))
+	got := en.drain()
+	if got := metricValues(got, entityKey(t, snap, "binary_sensor.garage_motion"), catalog.AttrValue); !slices.Equal(got, []string{"1"}) {
+		t.Errorf("points of the motion sensor = %v", got)
+	}
+	if got := metricValues(en.drain(), "", ""); len(got) != 0 {
+		t.Errorf("points = %v", got)
+	}
+	if down.count() != 0 {
+		t.Errorf("reads = %d", down.count())
+	}
+}
+
+// A change that the engine made is in its memory too, so a restart does not write it again.
+func TestEngine_MemoryHoldsTheChangesOfTheLastRun(t *testing.T) {
+	en := newEnv(t, selection.Rules{})
+	snap := snapshot(t)
+	first := en.engineWith(en.c, en.q)
+	if err := first.Sync(context.Background(), snap, t0); err != nil {
+		t.Fatal(err)
+	}
+	en.publishAll()
+	// The user renames a device. The engine writes the new name and the mode change.
+	for i := range snap.Devices {
+		if snap.Devices[i].ID == "dev_garage_motion" {
+			snap.Devices[i].NameByUser = "Garage Door Motion"
+		}
+	}
+	setState(&snap, "climate.kitchen_thermostat", "off", t0.Add(time.Minute))
+	if err := first.Sync(context.Background(), snap, t0.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if items := en.drain(); len(ofKind(items, queue.KindRecord)) != 1 || len(ofKind(items, queue.KindState)) != 1 {
+		t.Fatalf("items = %+v", items)
+	}
+	// Both items are in the queue file but not in Omnismith. A restart while Omnismith is down must not queue them again.
+	second := en.engineWith(&failingReader{err: errNetwork}, en.q)
+	if err := second.Sync(context.Background(), snap, t0.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	items := en.drain()
+	if len(ofKind(items, queue.KindRecord)) != 0 || len(ofKind(items, queue.KindState)) != 0 {
+		t.Fatalf("the restart wrote again: %+v", items)
+	}
+}
+
+func TestEngine_AnEntityThatBecomesSelectedIsQueuedWithoutAnyRead(t *testing.T) {
+	en := newEnv(t, selection.Rules{})
+	snap := snapshot(t)
+	snap.Entities = append(snap.Entities, hass.EntityEntry{ID: "regnew", EntityID: "sensor.late_number", DeviceID: "dev_kitchen_sensor"})
+	snap.States = append(snap.States, hass.State{EntityID: "sensor.late_number", State: "unknown", Attributes: map[string]any{"friendly_name": "Late Number"}, LastChanged: t0, LastUpdated: t0})
+	reader := &countingReader{inner: en.c}
+	e := en.engineWith(reader, nil)
+	if err := e.Sync(context.Background(), snap, t0); err != nil {
+		t.Fatal(err)
+	}
+	en.drain()
+	reads := reader.count()
+	st := hass.State{EntityID: "sensor.late_number", State: "42.5", Attributes: map[string]any{"friendly_name": "Late Number"}, LastChanged: t0.Add(time.Minute)}
+	e.Handle(hass.Event{Type: hass.EventStateChanged, State: &hass.StateChange{EntityID: st.EntityID, New: &st}}, t0.Add(time.Minute))
+	if reader.count() != reads {
+		t.Errorf("Handle made %d reads: it must not wait for Omnismith", reader.count()-reads)
+	}
+	items := en.drain()
+	rec := find(items, queue.KindRecord, catalog.TemplateEntity, siteID+":regnew")
+	if rec == nil || rec.Refs[catalog.AttrDeviceRef].Key != siteID+":dev_kitchen_sensor" {
+		t.Fatalf("items = %+v", items)
+	}
+	if e.Unchecked() == 0 {
+		t.Error("the new record is not checked yet")
+	}
+}
+
+func TestEngine_HeartbeatWritesTheLastErrorInItsOwnItem(t *testing.T) {
+	en := newEnv(t, selection.Rules{})
+	en.sync(snapshot(t), t0)
+	en.drain()
+	en.e.Heartbeat(t0.Add(time.Minute), 0, 0, "HTTP 503")
+	items := en.drain()
+	if len(items) != 2 {
+		t.Fatalf("items = %+v", items)
+	}
+	var seen, errText int
+	for _, it := range items {
+		_, hasSeen := it.Attrs[catalog.AttrLastSeenAt]
+		_, hasErr := it.Attrs[catalog.AttrLastError]
+		if hasSeen && hasErr {
+			t.Errorf("the heartbeat and the error share an item: %+v", it)
+		}
+		if hasSeen {
+			seen++
+		}
+		if hasErr {
+			errText++
+		}
+	}
+	if seen != 1 || errText != 1 {
+		t.Errorf("items with the time = %d, with the error = %d", seen, errText)
 	}
 }
 
