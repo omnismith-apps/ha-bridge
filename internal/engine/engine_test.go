@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -29,6 +30,9 @@ const siteID = "site-1"
 
 var t0 = time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
 
+// defaultGap is the minimum point gap of the engine that newEnv makes.
+const defaultGap = 10 * time.Second
+
 type env struct {
 	t   *testing.T
 	srv *omnitest.Server
@@ -36,11 +40,15 @@ type env struct {
 	q   *queue.Queue
 	ids publish.IDs
 	e   *engine.Engine
+	gap time.Duration
 }
 
 func quiet() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
 
-func newEnv(t *testing.T, rules selection.Rules) *env {
+func newEnv(t *testing.T, rules selection.Rules) *env { return newEnvWith(t, rules, defaultGap) }
+
+// newEnvWith makes an env whose engines use a minimum point gap.
+func newEnvWith(t *testing.T, rules selection.Rules, gap time.Duration) *env {
 	t.Helper()
 	srv := omnitest.New()
 	t.Cleanup(srv.Close)
@@ -60,7 +68,7 @@ func newEnv(t *testing.T, rules selection.Rules) *env {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = q.Close() })
-	en := &env{t: t, srv: srv, c: c, q: q, ids: publish.NewIDs()}
+	en := &env{t: t, srv: srv, c: c, q: q, ids: publish.NewIDs(), gap: gap}
 	en.e = en.newEngine(rules)
 	return en
 }
@@ -68,7 +76,7 @@ func newEnv(t *testing.T, rules selection.Rules) *env {
 // newEngine makes an engine with empty memory on the same queue and project.
 func (en *env) newEngine(rules selection.Rules) *engine.Engine {
 	return engine.New(engine.Options{
-		SiteID: siteID, AddonVersion: "0.1.0", Rules: rules,
+		SiteID: siteID, AddonVersion: "0.1.0", Rules: rules, MinPointGap: en.gap,
 		Queue: en.q, IDs: en.ids, Reader: en.c, Log: quiet(),
 	})
 }
@@ -194,6 +202,53 @@ func metricValues(items []queue.Item, key, slug string) []string {
 		}
 	}
 	return out
+}
+
+// points returns the value points of one entity, in the order of the queue.
+func points(items []queue.Item, key string) []queue.Metric {
+	var out []queue.Metric
+	for _, it := range items {
+		if it.Kind != queue.KindMetric || it.Key != key {
+			continue
+		}
+		for _, m := range it.Metrics {
+			if m.Slug == catalog.AttrValue {
+				out = append(out, m)
+			}
+		}
+	}
+	return out
+}
+
+// wantPoints checks the values and the times of the points of one entity.
+func wantPoints(t *testing.T, got []queue.Metric, values []string, times []time.Time) {
+	t.Helper()
+	if len(got) != len(values) || len(times) != len(values) {
+		t.Fatalf("points = %+v, want values %v at %v", got, values, times)
+	}
+	for i, m := range got {
+		value, at := values[i], times[i] //nolint:gosec // the guard above checks the lengths
+		if m.Value != value || !m.At.Equal(at) {
+			t.Errorf("point %d = %s at %v, want %s at %v", i, m.Value, m.At, value, at)
+		}
+	}
+}
+
+// emitAttributeChange sends a state change that keeps the state and the change time and sets one new attribute.
+func (en *env) emitAttributeChange(snap *hass.Snapshot, entityID string, now time.Time) {
+	en.t.Helper()
+	for i := range snap.States {
+		if snap.States[i].EntityID != entityID {
+			continue
+		}
+		old := snap.States[i]
+		next := old
+		next.Attributes = map[string]any{"friendly_name": "New name"}
+		snap.States[i] = next
+		en.e.Handle(changeEvent(old, next), now)
+		return
+	}
+	en.t.Fatalf("no state for %s", entityID)
 }
 
 func TestEngine_FirstSyncCreatesSiteDevicesEntities(t *testing.T) {
@@ -451,59 +506,244 @@ func TestEngine_OnOffComesBackFromUnavailableWithAPoint(t *testing.T) {
 	}
 }
 
-func TestEngine_NumericIsSampledNotPushedOnChange(t *testing.T) {
+const kitchenTemp = "sensor.kitchen_temperature"
+
+func TestEngine_SyncWritesTheCurrentNumericValue(t *testing.T) {
+	en := newEnv(t, selection.Rules{})
+	snap := snapshot(t)
+	en.sync(snap, t0)
+	items := en.drain()
+	key := entityKey(t, snap, kitchenTemp)
+	var kitchenItems int
+	for _, it := range items {
+		if it.Kind == queue.KindMetric && it.Key == key {
+			kitchenItems++
+			if len(it.Metrics) != 1 {
+				t.Errorf("the kitchenTemp item has %d points, want 1", len(it.Metrics))
+			}
+		}
+	}
+	if kitchenItems != 1 {
+		t.Fatalf("metric items of the kitchenTemp temperature = %d, want 1", kitchenItems)
+	}
+	// The point has the time of the sync, not the time of the last change in the snapshot.
+	wantPoints(t, points(items, key), []string{"21.5"}, []time.Time{t0})
+	// Each numeric entity with a value gets its first point: 4 temperatures and the humidity.
+	for _, id := range []string{"sensor.garage_temperature_air", "sensor.garage_temperature_floor", "sensor.living_room_temperature", "sensor.kitchen_humidity"} {
+		if got := points(items, entityKey(t, snap, id)); len(got) != 1 || !got[0].At.Equal(t0) {
+			t.Errorf("first point of %s = %+v", id, got)
+		}
+	}
+	if got := points(items, entityKey(t, snap, "sensor.workshop_temperature")); len(got) != 0 {
+		t.Errorf("an unavailable entity got a point: %+v", got)
+	}
+
+	// The same snapshot again changes no value: no numeric point.
+	en.sync(snap, t0.Add(time.Minute))
+	if items := en.drain(); len(ofKind(items, queue.KindMetric)) != 0 {
+		t.Errorf("a second sync of the same values queued points: %+v", items)
+	}
+}
+
+func TestEngine_NumericChangeIsAPointAtItsChangeTime(t *testing.T) {
 	en := newEnv(t, selection.Rules{})
 	snap := snapshot(t)
 	en.sync(snap, t0)
 	en.drain()
-	key := entityKey(t, snap, "sensor.kitchen_temperature")
-	for i, v := range []string{"21.6", "21.7", "21.8", "21.9", "22.0"} {
-		at := t0.Add(time.Duration(i+1) * time.Second)
-		en.emit(&snap, "sensor.kitchen_temperature", v, at, at)
+	key := entityKey(t, snap, kitchenTemp)
+	at := t0.Add(20 * time.Second)
+	en.emit(&snap, kitchenTemp, "21.6", at, at.Add(300*time.Millisecond))
+	items := en.drain()
+	if len(items) != 1 || items[0].Kind != queue.KindMetric || items[0].Key != key || len(items[0].Metrics) != 1 {
+		t.Fatalf("items = %+v, want one metric item", items)
 	}
+	if m := items[0].Metrics[0]; m.Slug != catalog.AttrValue || m.Value != "21.6" || !m.At.Equal(at) {
+		t.Errorf("point = %+v, want ha_value 21.6 at %v", m, at)
+	}
+}
+
+func TestEngine_NumericChangesInsideTheGapKeepTheLast(t *testing.T) {
+	en := newEnv(t, selection.Rules{})
+	snap := snapshot(t)
+	en.sync(snap, t0)
+	en.drain()
+	key := entityKey(t, snap, kitchenTemp)
+	en.emit(&snap, kitchenTemp, "21.6", t0.Add(20*time.Second), t0.Add(20*time.Second))
+	wantPoints(t, points(en.drain(), key), []string{"21.6"}, []time.Time{t0.Add(20 * time.Second)})
+
+	en.emit(&snap, kitchenTemp, "21.7", t0.Add(22*time.Second), t0.Add(22*time.Second))
+	en.emit(&snap, kitchenTemp, "21.8", t0.Add(25*time.Second), t0.Add(25*time.Second))
 	if items := en.drain(); len(items) != 0 {
-		t.Fatalf("a numeric change pushed %d items, want 0", len(items))
+		t.Fatalf("changes inside the gap queued %+v", items)
+	}
+	en.e.EmitHeld(t0.Add(26 * time.Second)) // the gap ends at +30s
+	if items := en.drain(); len(items) != 0 {
+		t.Fatalf("a flush tick inside the gap queued %+v", items)
+	}
+	en.e.EmitHeld(t0.Add(31 * time.Second))
+	wantPoints(t, points(en.drain(), key), []string{"21.8"}, []time.Time{t0.Add(25 * time.Second)})
+	en.e.EmitHeld(t0.Add(60 * time.Second))
+	if items := en.drain(); len(items) != 0 {
+		t.Fatalf("a held value was queued twice: %+v", items)
+	}
+}
+
+func TestEngine_NumericChangeAfterTheGapDropsTheHeldValue(t *testing.T) {
+	en := newEnv(t, selection.Rules{})
+	snap := snapshot(t)
+	en.sync(snap, t0)
+	en.drain()
+	key := entityKey(t, snap, kitchenTemp)
+	en.emit(&snap, kitchenTemp, "21.6", t0.Add(20*time.Second), t0.Add(20*time.Second))
+	en.emit(&snap, kitchenTemp, "21.7", t0.Add(22*time.Second), t0.Add(22*time.Second)) // held
+	en.drain()
+	en.emit(&snap, kitchenTemp, "21.9", t0.Add(35*time.Second), t0.Add(35*time.Second))
+	wantPoints(t, points(en.drain(), key), []string{"21.9"}, []time.Time{t0.Add(35 * time.Second)})
+	en.e.EmitHeld(t0.Add(2 * time.Minute))
+	if items := en.drain(); len(items) != 0 {
+		t.Fatalf("the dropped held value came back: %+v", items)
+	}
+}
+
+func TestEngine_SameNumericValueWritesNoPoint(t *testing.T) {
+	en := newEnv(t, selection.Rules{})
+	snap := snapshot(t)
+	en.sync(snap, t0)
+	en.drain()
+	en.emit(&snap, kitchenTemp, "21.6", t0.Add(20*time.Second), t0.Add(20*time.Second))
+	en.drain()
+
+	// Home Assistant sends a state change for an attribute change too. The value stays the same.
+	// Inside the gap and after the gap: no point.
+	en.emitAttributeChange(&snap, kitchenTemp, t0.Add(25*time.Second))
+	en.emitAttributeChange(&snap, kitchenTemp, t0.Add(40*time.Second))
+	if items := en.drain(); len(items) != 0 {
+		t.Fatalf("an attribute change queued %+v", items)
 	}
 
-	sampleAt := t0.Add(5 * time.Minute)
-	en.e.Sample(sampleAt)
+	// A value that goes back to the last point inside the gap leaves no held point for the value in between.
+	en.emit(&snap, kitchenTemp, "21.7", t0.Add(41*time.Second), t0.Add(41*time.Second)) // a point: the gap ended at +30s
+	wantPoints(t, points(en.drain(), entityKey(t, snap, kitchenTemp)), []string{"21.7"}, []time.Time{t0.Add(41 * time.Second)})
+	en.emit(&snap, kitchenTemp, "21.8", t0.Add(43*time.Second), t0.Add(43*time.Second)) // held
+	en.emit(&snap, kitchenTemp, "21.7", t0.Add(45*time.Second), t0.Add(45*time.Second)) // back to the last point
+	en.e.EmitHeld(t0.Add(time.Minute))
+	if items := en.drain(); len(items) != 0 {
+		t.Fatalf("a value that went back queued %+v", items)
+	}
+}
+
+func TestEngine_SampleRepeatsOnlyValuesWithoutAPoint(t *testing.T) {
+	en := newEnv(t, selection.Rules{})
+	snap := snapshot(t)
+	en.sync(snap, t0)
+	en.drain()
+	key := entityKey(t, snap, kitchenTemp)
+	en.emit(&snap, kitchenTemp, "21.6", t0.Add(20*time.Second), t0.Add(20*time.Second))
+	en.drain()
+
+	// The sync points and the change count as points: only the climate entity gets a sample.
+	en.e.Sample(t0.Add(5 * time.Minute))
 	items := en.drain()
-	var found int
+	if len(items) != 1 || items[0].Key != entityKey(t, snap, "climate.kitchen_thermostat") {
+		t.Fatalf("the first sample = %+v, want the climate item only", items)
+	}
+
+	// The sensors did not change since the last sample: 5 numeric entities with a value and the climate entity.
+	sampleAt := t0.Add(10 * time.Minute)
+	en.e.Sample(sampleAt)
+	items = en.drain()
+	if len(items) != 6 {
+		t.Fatalf("the second sample = %d items, want 6: %+v", len(items), items)
+	}
 	for _, it := range items {
 		if it.Kind != queue.KindMetric {
 			t.Fatalf("unexpected item %+v", it)
 		}
-		if it.Key == key {
-			found++
-			if len(it.Metrics) != 1 || it.Metrics[0].Value != "22" || it.Metrics[0].Slug != catalog.AttrValue || !it.Metrics[0].At.Equal(sampleAt) {
-				t.Errorf("sample = %+v", it.Metrics)
-			}
-		}
 	}
-	if found != 1 {
-		t.Errorf("samples of the kitchen temperature = %d, want 1", found)
+	wantPoints(t, points(items, key), []string{"21.6"}, []time.Time{sampleAt})
+}
+
+func TestEngine_SampleSkipsAValueThatWaitsInTheGap(t *testing.T) {
+	en := newEnvWith(t, selection.Rules{}, 10*time.Minute)
+	snap := snapshot(t)
+	en.sync(snap, t0)
+	en.drain()
+	key := entityKey(t, snap, kitchenTemp)
+	en.emit(&snap, kitchenTemp, "21.6", t0.Add(11*time.Minute), t0.Add(11*time.Minute)) // a point: the gap from the sync ended at +10m
+	en.e.Sample(t0.Add(12 * time.Minute))
+	en.drain()
+	en.emit(&snap, kitchenTemp, "21.7", t0.Add(13*time.Minute), t0.Add(13*time.Minute)) // held until +21m
+
+	// The value has a point to come. A repeat now would write the value twice and break the gap.
+	en.e.Sample(t0.Add(17 * time.Minute))
+	items := en.drain()
+	if got := points(items, key); len(got) != 0 {
+		t.Fatalf("the sample repeated a value that waits in the gap: %+v", got)
 	}
-	// Numeric entities: 4 temperatures + humidity + the unavailable workshop sensor (skipped) = 5 samples, plus the climate sample.
-	if len(items) != 6 {
-		t.Errorf("samples = %d, want 6", len(items))
+	if len(items) != 5 { // the other 4 numeric entities and the climate entity
+		t.Errorf("the sample = %d items, want 5", len(items))
+	}
+	en.e.EmitHeld(t0.Add(22 * time.Minute))
+	wantPoints(t, points(en.drain(), key), []string{"21.7"}, []time.Time{t0.Add(13 * time.Minute)})
+}
+
+func TestEngine_NumericBackFromUnavailableIsAPoint(t *testing.T) {
+	en := newEnv(t, selection.Rules{})
+	snap := snapshot(t)
+	en.sync(snap, t0)
+	en.drain()
+	key := entityKey(t, snap, kitchenTemp)
+	en.emit(&snap, kitchenTemp, "21.6", t0.Add(20*time.Second), t0.Add(20*time.Second))
+	en.drain()
+	en.emit(&snap, kitchenTemp, "unavailable", t0.Add(40*time.Second), t0.Add(40*time.Second))
+	if got := points(en.drain(), key); len(got) != 0 {
+		t.Fatalf("unavailable queued a point: %+v", got)
+	}
+	// The same value as before the break is a change: the entity had no value in between.
+	en.emit(&snap, kitchenTemp, "21.6", t0.Add(50*time.Second), t0.Add(50*time.Second))
+	items := en.drain()
+	wantPoints(t, points(items, key), []string{"21.6"}, []time.Time{t0.Add(50 * time.Second)})
+	if len(ofKind(items, queue.KindMetric)) != 1 {
+		t.Errorf("metric items = %+v, want one", ofKind(items, queue.KindMetric))
 	}
 }
 
-func TestEngine_SampleSkipsUnavailableAndOddStates(t *testing.T) {
+func TestEngine_ZeroGapWritesEachChange(t *testing.T) {
+	en := newEnvWith(t, selection.Rules{}, 0)
+	snap := snapshot(t)
+	en.sync(snap, t0)
+	en.drain()
+	key := entityKey(t, snap, kitchenTemp)
+	c1, c2, c3 := t0.Add(time.Second), t0.Add(1200*time.Millisecond), t0.Add(1400*time.Millisecond)
+	en.emit(&snap, kitchenTemp, "21.6", c1, c1)
+	en.emit(&snap, kitchenTemp, "21.7", c2, c2)
+	en.emit(&snap, kitchenTemp, "21.8", c3, c3)
+	wantPoints(t, points(en.drain(), key), []string{"21.6", "21.7", "21.8"}, []time.Time{c1, c2, c3})
+	en.e.EmitHeld(t0.Add(time.Minute))
+	if items := en.drain(); len(items) != 0 {
+		t.Fatalf("a zero gap held a value: %+v", items)
+	}
+}
+
+func TestEngine_OddNumericStatesWriteNoPoint(t *testing.T) {
 	en := newEnv(t, selection.Rules{})
 	snap := snapshot(t)
 	en.sync(snap, t0)
 	en.drain()
 	air, floor, hum := "sensor.garage_temperature_air", "sensor.garage_temperature_floor", "sensor.kitchen_humidity"
-	en.emit(&snap, air, "12,5", t0.Add(time.Second), t0.Add(time.Second))
-	en.emit(&snap, floor, "NaN", t0.Add(time.Second), t0.Add(time.Second))
-	en.emit(&snap, hum, "", t0.Add(time.Second), t0.Add(time.Second))
-	en.emit(&snap, "sensor.kitchen_temperature", "unknown", t0.Add(time.Second), t0.Add(time.Second))
-	en.emit(&snap, "sensor.living_room_temperature", "hot", t0.Add(time.Second), t0.Add(time.Second))
+	// Each state is odd. At +20s the gap from the sync is over, so a number would be a point.
+	odd := t0.Add(20 * time.Second)
+	en.emit(&snap, air, "12,5", odd, odd)
+	en.emit(&snap, floor, "NaN", odd, odd)
+	en.emit(&snap, hum, "", odd, odd)
+	en.emit(&snap, kitchenTemp, "unknown", odd, odd)
+	en.emit(&snap, "sensor.living_room_temperature", "hot", odd, odd)
+	en.e.EmitHeld(t0.Add(time.Minute))
 	en.e.Sample(t0.Add(5 * time.Minute))
+	en.e.Sample(t0.Add(10 * time.Minute))
 	items := en.drain()
 	skipped := []string{entityKey(t, snap, air), entityKey(t, snap, floor), entityKey(t, snap, hum),
-		entityKey(t, snap, "sensor.kitchen_temperature"), entityKey(t, snap, "sensor.living_room_temperature"),
+		entityKey(t, snap, kitchenTemp), entityKey(t, snap, "sensor.living_room_temperature"),
 		entityKey(t, snap, "sensor.workshop_temperature")}
 	for _, it := range items {
 		if slices.Contains(skipped, it.Key) {
@@ -515,11 +755,29 @@ func TestEngine_SampleSkipsUnavailableAndOddStates(t *testing.T) {
 			}
 		}
 	}
-	// A good value after the odd one is sampled again.
-	en.emit(&snap, air, "13.5", t0.Add(6*time.Minute), t0.Add(6*time.Minute))
-	en.e.Sample(t0.Add(10 * time.Minute))
-	if got := metricValues(en.drain(), entityKey(t, snap, air), catalog.AttrValue); !slices.Equal(got, []string{"13.5"}) {
-		t.Errorf("values = %v", got)
+	// A good value after the odd one is a point.
+	good := t0.Add(11 * time.Minute)
+	en.emit(&snap, air, "13.5", good, good)
+	wantPoints(t, points(en.drain(), entityKey(t, snap, air)), []string{"13.5"}, []time.Time{good})
+}
+
+func TestEngine_ARateOfOneChangeEachSecondGivesAboutOnePointEachGap(t *testing.T) {
+	en := newEnv(t, selection.Rules{})
+	snap := snapshot(t)
+	en.sync(snap, t0)
+	en.drain()
+	key := entityKey(t, snap, kitchenTemp)
+	for i := range 60 {
+		at := t0.Add(20*time.Second + time.Duration(i)*time.Second)
+		en.emit(&snap, kitchenTemp, strconv.FormatFloat(30+float64(i)/10, 'f', 1, 64), at, at)
+	}
+	en.e.EmitHeld(t0.Add(80 * time.Second))
+	got := points(en.drain(), key)
+	if len(got) < 6 || len(got) > 12 {
+		t.Fatalf("60 changes in 60 s gave %d points, want 6 to 12: %+v", len(got), got)
+	}
+	if last := got[len(got)-1]; last.Value != "35.9" || !last.At.Equal(t0.Add(79*time.Second)) {
+		t.Errorf("the last point = %+v, want the last value of the burst at its own time", last)
 	}
 }
 
@@ -784,8 +1042,14 @@ func TestEngine_EntityRenameKeepsKey(t *testing.T) {
 	if got := records[0].Attrs; len(got) != 1 || got[catalog.AttrEntityID] != "sensor.kitchen_air_temperature" {
 		t.Errorf("attrs = %v", got)
 	}
-	// The renamed entity keeps its memory and its key for samples.
+	// The renamed entity keeps its memory: the sync did not write its value again.
+	if got := points(items, key); len(got) != 0 {
+		t.Errorf("the rename wrote points: %v", got)
+	}
+	// It keeps its key for samples. The first sample finds the point of the first sync. The second one repeats the value.
 	en.e.Sample(t0.Add(5 * time.Minute))
+	en.drain()
+	en.e.Sample(t0.Add(10 * time.Minute))
 	if got := metricValues(en.drain(), key, catalog.AttrValue); len(got) != 1 {
 		t.Errorf("samples under the old key = %v", got)
 	}
@@ -870,8 +1134,15 @@ func TestEngine_NewlySelectedEntityGetsItsRecordFirst(t *testing.T) {
 	if rec.Refs[catalog.AttrDeviceRef].Key != siteID+":dev_kitchen_sensor" {
 		t.Errorf("references = %+v", rec.Refs)
 	}
-	// It is sampled from now on.
+	// The first value is a point at its change time, and it comes after the record.
+	wantPoints(t, points(items, siteID+":regnew"), []string{"42.5"}, []time.Time{t0.Add(time.Minute)})
+	if len(items) != 2 || items[0].Kind != queue.KindRecord || items[1].Kind != queue.KindMetric {
+		t.Errorf("the record must come before its point: %+v", items)
+	}
+	// It is sampled from now on: the first sample finds the point, the second one repeats the value.
 	en.e.Sample(t0.Add(5 * time.Minute))
+	en.drain()
+	en.e.Sample(t0.Add(10 * time.Minute))
 	if got := metricValues(en.drain(), siteID+":regnew", catalog.AttrValue); !slices.Equal(got, []string{"42.5"}) {
 		t.Errorf("samples = %v", got)
 	}
@@ -969,6 +1240,7 @@ func TestEngine_NeverSendsLocationData(t *testing.T) {
 	snap := snapshot(t)
 	en.sync(snap, t0)
 	en.e.Sample(t0.Add(time.Minute))
+	en.e.Sample(t0.Add(2 * time.Minute)) // the second sample repeats the numeric values
 	en.e.ResendOnOff(t0.Add(time.Minute))
 	items := en.drain()
 	if len(items) == 0 {
@@ -1113,12 +1385,17 @@ func TestEngine_StartsWithoutReadsWhenOmnismithIsDown(t *testing.T) {
 			if e.Unchecked() != 19 || e.SelectedCount() != 13 {
 				t.Errorf("Unchecked = %d, SelectedCount = %d", e.Unchecked(), e.SelectedCount())
 			}
-			// Events, samples and the unavailable check work.
+			if got := points(items, entityKey(t, snap, "sensor.kitchen_temperature")); len(got) != 1 {
+				t.Errorf("first point of the kitchen temperature = %v", got)
+			}
+			// Events, samples and the unavailable check work. The first sample finds the points of the start.
+			// The second sample repeats 5 numeric values and writes the climate values: 1 + 1 + 6 points.
 			en.emitTo(e, &snap, "binary_sensor.garage_motion", "on", t0.Add(time.Second), t0.Add(time.Second))
 			e.Sample(t0.Add(time.Minute))
+			e.Sample(t0.Add(2 * time.Minute))
 			e.CheckUnavailable(t0)
 			got := en.drain()
-			if len(ofKind(got, queue.KindMetric)) != 1+6 || len(ofKind(got, queue.KindState)) != 1 {
+			if len(ofKind(got, queue.KindMetric)) != 1+1+6 || len(ofKind(got, queue.KindState)) != 1 {
 				t.Errorf("items after the start = %d metrics, %d states", len(ofKind(got, queue.KindMetric)), len(ofKind(got, queue.KindState)))
 			}
 		})
@@ -1347,11 +1624,20 @@ func TestEngine_EstimatePointsPerMonth(t *testing.T) {
 	// Numeric series: 4 temperatures, humidity and the workshop sensor = 6, and the climate entity has 2.
 	// On/off entities: 2 motion sensors, connectivity, 2 switches = 5.
 	const month = 30 * 24 * time.Hour
-	want := 8*int(month/(5*time.Minute)) + 5*720 + 4320
-	if got := en.e.EstimatePointsPerMonth(5 * time.Minute); got != want {
-		t.Errorf("estimate = %d, want %d", got, want)
+	low, high := en.e.EstimatePointsPerMonth(5*time.Minute, 10*time.Second)
+	wantLow := 6*int(month/(5*time.Minute)) + 2*int(month/(5*time.Minute)) + 5*720 + 4320
+	wantHigh := 6*int(month/(10*time.Second)) + 2*int(month/(5*time.Minute)) + 5*720 + 4320
+	if low != wantLow || high != wantHigh {
+		t.Errorf("estimate = %d to %d, want %d to %d", low, high, wantLow, wantHigh)
 	}
-	if got := en.e.EstimatePointsPerMonth(time.Hour); got != 8*720+5*720+4320 {
-		t.Errorf("estimate per hour = %d", got)
+	low, high = en.e.EstimatePointsPerMonth(time.Hour, 0) // a gap of 0 counts 1 second
+	if want := 8*720 + 5*720 + 4320; low != want {
+		t.Errorf("low per hour = %d, want %d", low, want)
+	}
+	if want := 6*int(month/time.Second) + 2*720 + 5*720 + 4320; high != want {
+		t.Errorf("high with a zero gap = %d, want %d", high, want)
+	}
+	if low, high := en.e.EstimatePointsPerMonth(0, time.Second); low != 0 || high != 0 {
+		t.Errorf("estimate without a sample interval = %d to %d, want 0 to 0", low, high)
 	}
 }

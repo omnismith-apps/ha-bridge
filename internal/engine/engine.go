@@ -55,7 +55,9 @@ type Options struct {
 	// Memory keeps what the engine knows about the records, so that a restart needs no read of Omnismith.
 	// It can be nil. Then the engine reads each record after a restart.
 	Memory queue.Memory
-	Log    *slog.Logger
+	// MinPointGap is the least time between two points of one numeric value. Zero writes each change.
+	MinPointGap time.Duration
+	Log         *slog.Logger
 }
 
 // availability is what Omnismith holds in ha_available for an entity.
@@ -111,6 +113,19 @@ type ent struct {
 	onoff               int
 	hasOnOff            bool
 	needPoint           bool // the next on/off value needs a point even when it is the same
+
+	// The throttle of a numeric entity. The engine keeps it in memory only.
+	lastPoint        string    // the formatted value of the last point that the engine queued. Empty means no point yet.
+	nextPointAt      time.Time // the earliest change time for the next leading point
+	held             heldPoint // the last change that came inside the gap
+	pointSinceSample bool      // the engine queued a point after the previous Sample
+}
+
+// heldPoint is a numeric change that waits for the end of the gap.
+type heldPoint struct {
+	value string
+	at    time.Time
+	ok    bool
 }
 
 // Engine decides what to write. One goroutine must call its methods, except SelectedCount and Unchecked.
@@ -625,6 +640,7 @@ func (e *Engine) Handle(ev hass.Event, now time.Time) {
 // applyState updates the memory of an entity with a state. It queues the
 // writes that follow. At sync, an on/off value that is new to the engine gets
 // its point at the time of the sync and not at the time of the last change.
+// A numeric value follows the rules of applyNumeric.
 func (e *Engine) applyState(en *ent, st hass.State, now time.Time, atSync bool) {
 	en.last = st
 	at := st.LastChanged
@@ -637,6 +653,7 @@ func (e *Engine) applyState(en *ent, st hass.State, now time.Time, atSync bool) 
 		}
 		en.hasValue, en.hasTarget = false, false
 		en.needPoint = true
+		en.forgetNumeric()
 		return
 	}
 	en.since = time.Time{}
@@ -647,7 +664,7 @@ func (e *Engine) applyState(en *ent, st hass.State, now time.Time, atSync bool) 
 	}
 	switch en.kind {
 	case model.KindNumeric:
-		en.value, en.hasValue = model.Numeric(st.State)
+		e.applyNumeric(en, st.State, at, now, atSync)
 	case model.KindOnOff:
 		v, ok := model.OnOff(st.State)
 		if !ok {
@@ -673,6 +690,54 @@ func (e *Engine) applyState(en *ent, st hass.State, now time.Time, atSync bool) 
 	}
 }
 
+// applyNumeric handles a new state of a numeric entity. The engine writes a
+// point for each change, but not more than one point for each gap:
+//
+//   - At sync, a value that differs from the last point is a point. The gap does not apply.
+//   - A value that equals the last point is no change. It queues nothing and drops a held value.
+//   - A change at or after the end of the gap is a point. It drops a held value.
+//   - A change inside the gap is held. A later change replaces it. EmitHeld queues it.
+//   - A state without a valid number is no value. The next valid value is a change.
+func (e *Engine) applyNumeric(en *ent, state string, at, now time.Time, atSync bool) {
+	v, ok := model.Numeric(state)
+	en.value, en.hasValue = v, ok
+	if !ok {
+		en.forgetNumeric()
+		return
+	}
+	s := model.FormatValue(v)
+	switch {
+	case s == en.lastPoint:
+		en.held = heldPoint{}
+	case atSync:
+		pointAt := at
+		if en.lastPoint == "" {
+			pointAt = now
+		}
+		e.emitNumeric(en, s, pointAt)
+	case !at.Before(en.nextPointAt):
+		e.emitNumeric(en, s, at)
+	default:
+		en.held = heldPoint{value: s, at: at, ok: true}
+	}
+}
+
+// forgetNumeric makes the entity a numeric entity without a value: the next
+// valid value is a change. It keeps nextPointAt, so that a flapping entity does not break the gap.
+func (en *ent) forgetNumeric() {
+	en.lastPoint = ""
+	en.held = heldPoint{}
+}
+
+// emitNumeric queues a point of a numeric entity and starts a new gap after the time of the point.
+func (e *Engine) emitNumeric(en *ent, value string, at time.Time) {
+	e.emitMetric(catalog.TemplateEntity, en.key, en.entityID, queue.Metric{Slug: catalog.AttrValue, Value: value, At: at})
+	en.lastPoint = value
+	en.pointSinceSample = true
+	en.held = heldPoint{}
+	en.nextPointAt = at.Add(e.o.MinPointGap)
+}
+
 func (e *Engine) emitState(template, key, label string, attrs map[string]string, bools map[string]bool, at time.Time) {
 	e.emit(queue.Item{Kind: queue.KindState, Template: template, Key: key, Label: label, Attrs: attrs, Bools: bools, At: at})
 }
@@ -688,25 +753,45 @@ func (e *Engine) commitOrLog() {
 	}
 }
 
-// Sample queues the latest numeric value of each numeric entity, with the
-// time of the sample. A climate entity gets its current and target temperature.
-// An entity that is unavailable or has no number gets no point.
+// EmitHeld queues the held value of each numeric entity whose gap is over.
+// The point has the time of the change, not the time of this call. The runner
+// calls it on each flush tick.
+func (e *Engine) EmitHeld(now time.Time) {
+	for _, en := range e.order {
+		if en.held.ok && !now.Before(en.nextPointAt) {
+			e.emitNumeric(en, en.held.value, en.held.at)
+		}
+	}
+	e.commitOrLog()
+}
+
+// Sample is the keepalive of the numeric values. It queues the current value,
+// with the time of the sample, of each numeric entity that got no point since
+// the previous Sample. An entity that waits for the end of its gap gets no
+// repeat, because its held point comes. An entity that is unavailable or has
+// no number gets no point. A climate entity gets its current and target
+// temperature on each call.
 func (e *Engine) Sample(now time.Time) {
 	for _, en := range e.order {
-		var points []queue.Metric
 		switch {
-		case en.kind == model.KindNumeric && en.hasValue:
-			points = append(points, queue.Metric{Slug: catalog.AttrValue, Value: model.FormatValue(en.value), At: now})
+		case en.kind == model.KindNumeric:
+			if en.hasValue && !en.pointSinceSample && !en.held.ok {
+				s := model.FormatValue(en.value)
+				e.emitMetric(catalog.TemplateEntity, en.key, en.entityID, queue.Metric{Slug: catalog.AttrValue, Value: s, At: now})
+				en.lastPoint = s
+			}
+			en.pointSinceSample = false
 		case en.kind == model.KindOther && model.Domain(en.entityID) == "climate":
+			var points []queue.Metric
 			if en.hasValue {
 				points = append(points, queue.Metric{Slug: catalog.AttrValue, Value: model.FormatValue(en.value), At: now})
 			}
 			if en.hasTarget {
 				points = append(points, queue.Metric{Slug: catalog.AttrTargetValue, Value: model.FormatValue(en.target), At: now})
 			}
-		}
-		if len(points) > 0 {
-			e.emitMetric(catalog.TemplateEntity, en.key, en.entityID, points...)
+			if len(points) > 0 {
+				e.emitMetric(catalog.TemplateEntity, en.key, en.entityID, points...)
+			}
 		}
 	}
 	e.commitOrLog()
@@ -771,8 +856,9 @@ type PlanLine struct {
 
 // Plan describes what ha-bridge would create for a snapshot. It reads and
 // writes nothing. It returns the records, the number of selected entities
-// and the estimate of metric points in 30 days.
-func Plan(o Options, snap hass.Snapshot, sample time.Duration) (lines []PlanLine, selected, estimate int) {
+// and the low and high estimate of metric points in 30 days. The gap is
+// Options.MinPointGap.
+func Plan(o Options, snap hass.Snapshot, sample time.Duration) (lines []PlanLine, selected, low, high int) {
 	e := New(o)
 	v := newView(snap)
 	var states []hass.State
@@ -787,29 +873,37 @@ func Plan(o Options, snap hass.Snapshot, sample time.Duration) (lines []PlanLine
 	for _, en := range ents {
 		e.order = append(e.order, en)
 	}
-	return lines, len(e.order), e.EstimatePointsPerMonth(sample)
+	low, high = e.EstimatePointsPerMonth(sample, o.MinPointGap)
+	return lines, len(e.order), low, high
 }
 
 // SelectedCount returns the number of entities that the last sync selected. It is safe to call from any goroutine.
 func (e *Engine) SelectedCount() int { return int(e.selected.Load()) }
 
 // EstimatePointsPerMonth estimates the metric points that the selection
-// makes in 30 days: each numeric series once for each sample, each on/off
-// entity once for each hourly re-send, and the health points.
-func (e *Engine) EstimatePointsPerMonth(sample time.Duration) int {
+// makes in 30 days. Each on/off entity makes one point for each hourly
+// re-send, and the health points are one for each 10 minutes. The low
+// estimate counts each numeric series once for each sample, which is the
+// rate of a value that does not change. The high estimate counts each
+// numeric series once for each gap (at least 1 second), which is the rate of
+// a value that changes all the time. A climate entity counts as 2 series
+// once for each sample. A sample of 0 or less gives 0 and 0.
+func (e *Engine) EstimatePointsPerMonth(sample, gap time.Duration) (low, high int) {
 	if sample <= 0 {
-		return 0
+		return 0, 0
 	}
-	series, onoff := 0, 0
+	const month = 30 * 24 * time.Hour
+	numeric, climate, onoff := 0, 0, 0
 	for _, en := range e.order {
 		switch {
 		case en.kind == model.KindNumeric:
-			series++
+			numeric++
 		case en.kind == model.KindOnOff:
 			onoff++
 		case model.Domain(en.entityID) == "climate":
-			series += 2
+			climate += 2
 		}
 	}
-	return series*int(30*24*time.Hour/sample) + onoff*resendsPerMonth + healthPerMonth
+	fixed := climate*int(month/sample) + onoff*resendsPerMonth + healthPerMonth
+	return numeric*int(month/sample) + fixed, numeric*int(month/max(gap, time.Second)) + fixed
 }

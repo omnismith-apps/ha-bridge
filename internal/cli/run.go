@@ -223,7 +223,7 @@ func dryRunCommand(ctx context.Context, cfg config.Config, rules selection.Rules
 	if !ok {
 		siteID = "SITE_ID"
 	}
-	lines, selected, estimate := engine.Plan(engine.Options{SiteID: siteID, SiteName: cfg.SiteName, AddonVersion: Version, Rules: rules}, snap, cfg.SampleInterval)
+	lines, selected, estimate, _ := engine.Plan(engine.Options{SiteID: siteID, SiteName: cfg.SiteName, AddonVersion: Version, Rules: rules, MinPointGap: cfg.MinPointGap}, snap, cfg.SampleInterval)
 	for _, l := range lines {
 		fmt.Fprintf(stdout, "%s %s %s\n", l.Template, l.Key, l.Name)
 	}
