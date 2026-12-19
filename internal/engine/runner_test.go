@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -345,7 +346,12 @@ func TestRunner_StopQueuesTheHeldValue(t *testing.T) {
 
 	changed := time.Now().UTC().Truncate(time.Microsecond) // inside the gap of the sync point
 	s.ha.Change("sensor.kitchen_temperature", "22.5", changed)
-	time.Sleep(200 * time.Millisecond) // the runner reads the event and holds the value
+	// The runner reads the events in order. The point of the next on/off change shows that the runner holds the value.
+	motionKey := entityKey(t, s.snap, "binary_sensor.garage_motion")
+	s.ha.Change("binary_sensor.garage_motion", "on", time.Now().UTC())
+	s.waitFor("the on/off point after the numeric change", func() bool {
+		return slices.ContainsFunc(queuedPoints(t, s.q, motionKey), func(m queue.Metric) bool { return m.Value == "1" })
+	})
 	if got := queuedPoints(t, s.q, kitchenKey); len(got) != 1 {
 		t.Fatalf("the change inside the gap reached the queue: %+v", got)
 	}
