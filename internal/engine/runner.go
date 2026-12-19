@@ -70,7 +70,7 @@ type RunnerOptions struct {
 	Client    HassClient
 	Publisher Flusher
 	Queue     *queue.Queue
-	// SampleInterval is the time between two samples of the numeric values.
+	// SampleInterval is the time between two repeats of a numeric value that does not change.
 	SampleInterval time.Duration
 	// FlushInterval is the time between two flushes of the queue.
 	FlushInterval time.Duration
@@ -194,6 +194,9 @@ func (r *runner) run(ctx context.Context) error {
 				r.o.Engine.CheckUnavailable(time.Now())
 			}
 		case <-flushTick.C:
+			if r.synced {
+				r.o.Engine.EmitHeld(time.Now())
+			}
 			r.flushAndSchedule(ctx, flushSoon, debounce)
 		case <-flushSoon.C:
 			r.flushAndSchedule(ctx, flushSoon, debounce)
@@ -218,8 +221,9 @@ func (r *runner) sync(ctx context.Context) bool {
 	}
 	if !r.synced {
 		r.synced = true
-		low, _ := r.o.Engine.EstimatePointsPerMonth(r.o.SampleInterval, r.o.Engine.o.MinPointGap)
-		r.log.Info("ha-bridge is ready", "entities", r.o.Engine.SelectedCount(), "estimated_points_per_month", low)
+		low, high := r.o.Engine.EstimatePointsPerMonth(r.o.SampleInterval, r.o.Engine.o.MinPointGap)
+		r.log.Info("ha-bridge is ready", "entities", r.o.Engine.SelectedCount(),
+			"estimated_points_per_month_min", low, "estimated_points_per_month_max", high)
 	}
 	return true
 }

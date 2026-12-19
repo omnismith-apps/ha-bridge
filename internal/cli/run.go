@@ -106,7 +106,7 @@ func runRun(ctx context.Context, args []string, stdout, stderr io.Writer, getenv
 	if err != nil {
 		return fail(stderr, err)
 	}
-	log.Info("ha-bridge starts", "version", Version, "mode", modeName(cfg.Mode), "sample_interval", cfg.SampleInterval, "flush_interval", cfg.FlushInterval)
+	log.Info("ha-bridge starts", "version", Version, "mode", modeName(cfg.Mode), "sample_interval", cfg.SampleInterval, "min_point_gap", cfg.MinPointGap, "flush_interval", cfg.FlushInterval)
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -123,7 +123,7 @@ func runRun(ctx context.Context, args []string, stdout, stderr io.Writer, getenv
 	}()
 	eng := engine.New(engine.Options{
 		SiteID: siteID, SiteName: cfg.SiteName, AddonVersion: Version, Rules: rules,
-		Queue: q, IDs: ids, Reader: c, Memory: q, Log: log,
+		Queue: q, IDs: ids, Reader: c, Memory: q, MinPointGap: cfg.MinPointGap, Log: log,
 	})
 	runDone := make(chan error, 1)
 	go func() {
@@ -223,11 +223,11 @@ func dryRunCommand(ctx context.Context, cfg config.Config, rules selection.Rules
 	if !ok {
 		siteID = "SITE_ID"
 	}
-	lines, selected, estimate, _ := engine.Plan(engine.Options{SiteID: siteID, SiteName: cfg.SiteName, AddonVersion: Version, Rules: rules, MinPointGap: cfg.MinPointGap}, snap, cfg.SampleInterval)
+	lines, selected, low, high := engine.Plan(engine.Options{SiteID: siteID, SiteName: cfg.SiteName, AddonVersion: Version, Rules: rules, MinPointGap: cfg.MinPointGap}, snap, cfg.SampleInterval)
 	for _, l := range lines {
 		fmt.Fprintf(stdout, "%s %s %s\n", l.Template, l.Key, l.Name)
 	}
-	fmt.Fprintf(stdout, "\nselected entities: %d\nestimated metric points per month: %d\n", selected, estimate)
+	fmt.Fprintf(stdout, "\nselected entities: %d\nestimated metric points per month: %d to %d\n", selected, low, high)
 	return ExitOK
 }
 

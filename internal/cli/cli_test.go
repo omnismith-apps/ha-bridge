@@ -217,7 +217,9 @@ func TestCLI_RunDryRunWritesNothing(t *testing.T) {
 	if len(f.omni.Entities()) != 0 {
 		t.Error("dry run created records")
 	}
-	for _, want := range []string{"ha_site ", "Test Home", "ha_device ", "Kitchen Climate", "ha_entity ", "Kitchen Temperature", "selected entities: 13", "metric points per month"} {
+	// 6 numeric series and 2 climate series, 5 on/off entities. Sample 5 minutes, gap 10 seconds.
+	for _, want := range []string{"ha_site ", "Test Home", "ha_device ", "Kitchen Climate", "ha_entity ", "Kitchen Temperature", "selected entities: 13",
+		"estimated metric points per month: 77040 to 1580400\n"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output lacks %q:\n%s", want, out)
 		}
@@ -230,6 +232,19 @@ func TestCLI_RunDryRunWritesNothing(t *testing.T) {
 	entries, _ := os.ReadDir(f.data)
 	if len(entries) != 0 {
 		t.Errorf("dry run made files in the data folder: %v", entries)
+	}
+}
+
+// The high estimate follows the option min_point_gap. The low estimate does not.
+func TestCLI_RunDryRunEstimateUsesTheGap(t *testing.T) {
+	f := newFixture(t)
+	f.env["HA_BRIDGE_MIN_POINT_GAP"] = "60s"
+	code, out, errb := f.run(context.Background(), "run", "--dry-run")
+	if code != 0 {
+		t.Fatalf("exit code = %d\n%s%s", code, out, errb)
+	}
+	if want := "estimated metric points per month: 77040 to 284400\n"; !strings.Contains(out, want) {
+		t.Errorf("output lacks %q:\n%s", want, out)
 	}
 }
 
@@ -488,6 +503,33 @@ func TestCLI_RunCollectsWhileOmnismithIsDownAndSendsAfterwards(t *testing.T) {
 		}
 	case <-time.After(15 * time.Second):
 		t.Fatal("run did not stop")
+	}
+}
+
+// The start line names the gap. The ready line gives a low and a high estimate of the points.
+func TestCLI_RunLogsTheGapAndTheEstimate(t *testing.T) {
+	f := newFixture(t)
+	f.env["HA_BRIDGE_MIN_POINT_GAP"] = "30s"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	logs := &syncBuffer{}
+	done := make(chan int, 1)
+	go func() {
+		done <- cli.Run(ctx, []string{"run"}, io.Discard, logs, func(k string) string { return f.env[k] })
+	}()
+	deadline := time.Now().Add(30 * time.Second)
+	for !strings.Contains(logs.String(), "ha-bridge is ready") {
+		if time.Now().After(deadline) {
+			t.Fatalf("the add-on did not become ready:\n%s", logs)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	for _, want := range []string{"min_point_gap=30s", "estimated_points_per_month_min=77040", "estimated_points_per_month_max=543600"} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("the log lacks %q:\n%s", want, logs)
+		}
 	}
 }
 
