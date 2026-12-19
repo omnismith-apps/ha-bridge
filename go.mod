@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/coder/websocket v1.8.17
-	github.com/omnismith-apps/go-kit v0.1.1
+	github.com/omnismith-apps/go-kit v0.1.2
 	go.etcd.io/bbolt v1.5.1
 	gopkg.in/yaml.v3 v3.0.1
 )
