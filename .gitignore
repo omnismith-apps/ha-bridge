@@ -11,3 +11,4 @@ coverage.out
 
 # Local design and plan documents: never commit
 /docs/superpowers/
+/.env.sandbox

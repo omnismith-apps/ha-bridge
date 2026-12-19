@@ -2,7 +2,9 @@ BINARY   := ha-bridge
 VERSION  ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS  := -s -w -X main.version=$(VERSION)
 
-.PHONY: all build run test test-race lint vet fmt tidy addon-image clean help
+SANDBOX_ENV ?= .env.sandbox
+
+.PHONY: sandbox all build run test test-race lint vet fmt tidy addon-image clean help
 
 all: fmt vet lint test build ## Full local gate
 
@@ -18,6 +20,10 @@ test: ## Unit tests
 
 test-race: ## Unit tests with the race detector and coverage
 	go test -race -coverprofile=coverage.out -covermode=atomic ./...
+
+sandbox: ## Restart check against a real Omnismith test project (reads $(SANDBOX_ENV))
+	@[ -f $(SANDBOX_ENV) ] || { echo "$(SANDBOX_ENV) is missing: set OMNISMITH_BASE_URL, OMNISMITH_ACCESS_TOKEN and OMNISMITH_PROJECT_ID of a test project"; exit 1; }
+	@set -a; . ./$(SANDBOX_ENV); set +a; go test -tags sandbox -count=1 -run Sandbox -v ./internal/engine/
 
 lint: ## golangci-lint (install: https://golangci-lint.run/docs/welcome/install/)
 	golangci-lint run ./...
