@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0
+
+- Write a numeric point on each change, at the time of the change, with the new option `min_point_gap` (default 10 seconds).
+- Repeat a numeric value that does not change once for each `sample_interval`.
+- Write the current numeric values at start.
+- Show a low and a high estimate of the metric points.
+
 ## 0.1.0
 
 First pilot release.

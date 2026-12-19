@@ -1,5 +1,5 @@
 name: Omnismith Bridge
-version: "0.1.0"
+version: "0.2.0"
 slug: ha_bridge
 description: Send Home Assistant state to an Omnismith project
 url: https://github.com/omnismith-apps/ha-bridge

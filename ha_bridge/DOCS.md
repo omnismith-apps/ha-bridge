@@ -12,7 +12,7 @@ The add-on creates three templates in your project. Each template has a name tha
 
 It writes the data in these ways:
 
-- A numeric value (a temperature, for example) becomes a metric series. The add-on writes one point for each `sample_interval`.
+- A numeric value (a temperature, for example) becomes a metric series. The add-on writes one point for each change, at the time of the change. It writes no more than one point for each `min_point_gap` and keeps the last value of a short burst. When the value does not change, the add-on repeats it once for each `sample_interval`.
 - An on/off value (a switch or a motion sensor, for example) becomes a metric series of 0 and 1. The add-on writes one point for each change. It also repeats the current value each hour.
 - A state with text (the mode of a thermostat, for example) becomes a value of the record. The add-on writes it when it changes.
 - An entity that stays unavailable for 5 minutes or more gets the value "available = false". The value goes back to true when the entity comes back.
@@ -30,7 +30,7 @@ Use the options `include` and `exclude` to change the selection. A pattern uses 
 3. An `include` pattern adds the entity.
 4. The default selection adds the entity.
 
-At start the add-on writes one line to the log with the number of selected entities and an estimate of the metric points for 30 days.
+At start the add-on writes one line to the log with the number of selected entities and a low and a high estimate of the metric points for 30 days. The low estimate is for values that do not change. The high estimate is for values that change all the time.
 
 ## Options
 
@@ -40,7 +40,7 @@ At start the add-on writes one line to the log with the number of selected entit
 - `site_name`: the name of the site in Omnismith. When empty, the add-on uses the location name of Home Assistant.
 - `include`: the list of patterns to add to the default selection.
 - `exclude`: the list of patterns to remove from the selection.
-- `sample_interval`: the time in seconds between two samples of a numeric value. From 60 to 3600. The default is 300.
+- `sample_interval`: the time in seconds between two repeats of a numeric value that does not change. From 60 to 3600. The default is 300.
 - `min_point_gap`: the least time in seconds between two points of one numeric value. From 0 to 600. 0 writes each change. The default is 10.
 - `flush_interval`: the time in seconds between two sends to Omnismith. From 10 to 600. The default is 60.
 - `log_level`: one of `debug`, `info`, `warning` and `error`. The default is `info`.
