@@ -1,0 +1,316 @@
+package engine_test
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/omnismith-apps/go-kit/omni"
+	"github.com/omnismith-apps/go-kit/omni/omnitest"
+	"github.com/omnismith-apps/go-kit/schema"
+
+	"github.com/omnismith-apps/ha-bridge/internal/catalog"
+	"github.com/omnismith-apps/ha-bridge/internal/engine"
+	"github.com/omnismith-apps/ha-bridge/internal/hass"
+	"github.com/omnismith-apps/ha-bridge/internal/hass/hasstest"
+	"github.com/omnismith-apps/ha-bridge/internal/publish"
+	"github.com/omnismith-apps/ha-bridge/internal/queue"
+)
+
+const haToken = "ha-test-token"
+
+// system is a whole ha-bridge against a fake Home Assistant and a fake Omnismith.
+type system struct {
+	t    *testing.T
+	ha   *hasstest.Server
+	omni *omnitest.Server
+	c    *omni.Client
+	q    *queue.Queue
+	ids  publish.IDs
+	snap hass.Snapshot
+
+	cancel context.CancelFunc
+	done   chan error
+}
+
+// fastTiming runs every timer in milliseconds.
+func fastTiming() engine.Timing {
+	return engine.Timing{
+		Resend: 40 * time.Millisecond, Unavailable: 10 * time.Millisecond, Heartbeat: 30 * time.Millisecond,
+		Debounce: 10 * time.Millisecond, FlushAfterSync: 5 * time.Millisecond, Pause: 300 * time.Millisecond,
+		SyncRetry: 20 * time.Millisecond,
+	}
+}
+
+func newSystem(t *testing.T, queuePath string) *system {
+	t.Helper()
+	s := &system{t: t, snap: snapshot(t)}
+	s.ha = hasstest.New(s.snap, haToken)
+	t.Cleanup(s.ha.Close)
+	s.omni = omnitest.New()
+	t.Cleanup(s.omni.Close)
+	// No retries: a fault must reach the publisher at once.
+	c, err := omni.New(omni.Settings{BaseURL: s.omni.URL, Token: omnitest.Token, ProjectID: omnitest.ProjectID, Logger: quiet()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.c = c
+	cur, err := c.ReadSchema(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := schema.Apply(context.Background(), c, catalog.Desired(), cur, quiet()); err != nil {
+		t.Fatal(err)
+	}
+	if queuePath == "" {
+		queuePath = filepath.Join(t.TempDir(), "queue.db")
+	}
+	s.q, err = queue.Open(queuePath, 100000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.q.Close() })
+	s.ids = publish.NewIDs()
+	return s
+}
+
+// start runs the runner in the background.
+func (s *system) start(haURL, token string) {
+	s.t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	s.cancel = cancel
+	s.t.Cleanup(cancel)
+	client := hass.Dial(ctx, haURL, token, quiet())
+	eng := engine.New(engine.Options{SiteID: siteID, AddonVersion: "0.1.0", Queue: s.q, IDs: s.ids, Reader: s.c, Log: quiet()})
+	s.done = make(chan error, 1)
+	go func() {
+		s.done <- engine.Run(ctx, engine.RunnerOptions{
+			Engine: eng, Client: client, Publisher: publish.New(s.q, s.c, s.ids, quiet()), Queue: s.q,
+			SampleInterval: 25 * time.Millisecond, FlushInterval: 15 * time.Millisecond, Timing: fastTiming(), Log: quiet(),
+		})
+	}()
+}
+
+func (s *system) stop() error {
+	s.t.Helper()
+	s.cancel()
+	select {
+	case err := <-s.done:
+		return err
+	case <-time.After(5 * time.Second):
+		s.t.Fatal("the runner did not stop")
+		return nil
+	}
+}
+
+func (s *system) waitFor(what string, cond func() bool) {
+	s.t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			s.t.Fatalf("timeout: %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func (s *system) entityByKey(key string) *omnitest.EntitySnapshot {
+	for _, e := range s.omni.Entities() {
+		if e.ExternalKey == key {
+			return &e
+		}
+	}
+	return nil
+}
+
+func TestRunner_StartupSyncsAndFlushes(t *testing.T) {
+	s := newSystem(t, "")
+	s.start(s.ha.URL, haToken)
+	s.waitFor("the site record", func() bool { return s.entityByKey(siteID) != nil })
+	s.waitFor("19 records", func() bool { return len(s.omni.Entities()) == 19 })
+	site := s.entityByKey(siteID)
+	if site.TemplateSlug != catalog.TemplateSite || site.Values[catalog.AttrName] != "Test Home" {
+		t.Errorf("site = %+v", site)
+	}
+	kitchen := s.entityByKey(entityKey(t, s.snap, "sensor.kitchen_temperature"))
+	if kitchen == nil || kitchen.Values[catalog.AttrSiteRef] != site.ID {
+		t.Errorf("the kitchen record must point to the site: %+v", kitchen)
+	}
+	if err := s.stop(); err != nil {
+		t.Fatalf("a stop on request is not an error: %v", err)
+	}
+}
+
+func TestRunner_SamplesNumericValuesAndSendsOnOffChanges(t *testing.T) {
+	s := newSystem(t, "")
+	s.start(s.ha.URL, haToken)
+	kitchenKey := entityKey(t, s.snap, "sensor.kitchen_temperature")
+	motionKey := entityKey(t, s.snap, "binary_sensor.garage_motion")
+	s.waitFor("records", func() bool { return s.entityByKey(kitchenKey) != nil && s.entityByKey(motionKey) != nil })
+
+	s.waitFor("a sample", func() bool {
+		return len(s.omni.EntityMetrics(s.entityByKey(kitchenKey).ID)[catalog.AttrValue]) > 0
+	})
+	if got := s.omni.EntityMetrics(s.entityByKey(kitchenKey).ID)[catalog.AttrValue][0].Value; got != "21.5" {
+		t.Errorf("sample = %q", got)
+	}
+	changed := time.Now().UTC().Truncate(time.Microsecond)
+	s.ha.SetState(hass.State{EntityID: "binary_sensor.garage_motion", State: "on", LastChanged: changed, Attributes: map[string]any{"device_class": "motion"}})
+	s.waitFor("a point for the change", func() bool {
+		for _, o := range s.omni.EntityMetrics(s.entityByKey(motionKey).ID)[catalog.AttrValue] {
+			if o.Value == "1" {
+				ts, err := time.Parse(time.RFC3339Nano, o.UpdatedAt)
+				return err == nil && ts.Equal(changed)
+			}
+		}
+		return false
+	})
+	_ = s.stop()
+}
+
+func TestRunner_RegistryChangeUpdatesTheRecords(t *testing.T) {
+	s := newSystem(t, "")
+	s.start(s.ha.URL, haToken)
+	deviceKey := siteID + ":dev_garage_motion"
+	s.waitFor("the device record", func() bool { return s.entityByKey(deviceKey) != nil })
+	s.omni.ResetRequests()
+
+	s.ha.UpdateSnapshot(func(sn *hass.Snapshot) {
+		for i := range sn.Devices {
+			if sn.Devices[i].ID == "dev_garage_motion" {
+				sn.Devices[i].NameByUser = "Garage Door Motion"
+			}
+		}
+	})
+	s.ha.Emit(hasstest.Event{Type: "device_registry_updated", Data: map[string]any{"action": "update"}})
+	s.waitFor("the new name", func() bool {
+		d := s.entityByKey(deviceKey)
+		return d != nil && s.omni.EntityValues(d.ID)[catalog.AttrName] == "Garage Door Motion"
+	})
+	if got := len(s.omni.Entities()); got != 19 {
+		t.Errorf("records = %d, want 19: no duplicates", got)
+	}
+	_ = s.stop()
+}
+
+func TestRunner_HomeAssistantRestartDoesNotWriteRecordsAgain(t *testing.T) {
+	s := newSystem(t, "")
+	s.start(s.ha.URL, haToken)
+	s.waitFor("19 records", func() bool { return len(s.omni.Entities()) == 19 })
+	s.waitFor("an empty queue", func() bool { return s.q.Len() == 0 })
+	time.Sleep(100 * time.Millisecond)
+	s.omni.ResetRequests()
+
+	s.ha.DropConnections()
+	s.waitFor("a new connection", func() bool { return len(s.ha.Paths()) >= 2 && s.ha.Connections() == 1 })
+	time.Sleep(150 * time.Millisecond)
+	for _, r := range s.omni.Requests() {
+		if r.Method == "PUT" || (r.Method == "POST" && r.Path == "/entities/batch") {
+			t.Fatalf("a reconnect wrote records: %s %s", r.Method, r.Path)
+		}
+	}
+	if got := len(s.omni.Entities()); got != 19 {
+		t.Errorf("records = %d", got)
+	}
+	_ = s.stop()
+}
+
+func TestRunner_StopsOnAnInvalidHomeAssistantToken(t *testing.T) {
+	s := newSystem(t, "")
+	s.start(s.ha.URL, "wrong")
+	select {
+	case err := <-s.done:
+		if !errors.Is(err, hass.ErrAuth) {
+			t.Fatalf("error = %v, want ErrAuth", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the runner did not stop")
+	}
+}
+
+func TestRunner_SendsAHeartbeatAfterAFlushThatWorked(t *testing.T) {
+	s := newSystem(t, "")
+	s.start(s.ha.URL, haToken)
+	s.waitFor("a heartbeat", func() bool {
+		site := s.entityByKey(siteID)
+		if site == nil {
+			return false
+		}
+		for _, w := range s.omni.EntityHistory(site.ID) {
+			if w.Slug == catalog.AttrLastSeenAt {
+				return true
+			}
+		}
+		return false
+	})
+	_ = s.stop()
+}
+
+func TestRunner_NoHeartbeatWhileOmnismithFails(t *testing.T) {
+	s := newSystem(t, "")
+	// Every batch fails with 503: the flush fails and the site never becomes known.
+	s.omni.FailNext(omnitest.Fault{Method: "POST", PathPrefix: "/entities/batch", Status: 503, Times: 100000})
+	s.start(s.ha.URL, haToken)
+	time.Sleep(400 * time.Millisecond) // many heartbeat intervals
+	items, err := s.q.Peek(100000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) == 0 {
+		t.Fatal("the writes must wait in the queue")
+	}
+	for _, it := range items {
+		if it.Kind == queue.KindState && it.Template == catalog.TemplateSite {
+			t.Fatalf("a heartbeat was queued while Omnismith fails: %+v", it)
+		}
+	}
+	_ = s.stop()
+}
+
+func TestRunner_PausesAfterAQuotaError(t *testing.T) {
+	s := newSystem(t, "")
+	s.omni.FailNext(omnitest.Fault{Method: "POST", PathPrefix: "/entities/batch", Status: 402})
+	s.start(s.ha.URL, haToken)
+	s.waitFor("the 402 request", func() bool {
+		for _, r := range s.omni.Requests() {
+			if r.Method == "POST" && r.Path == "/entities/batch" {
+				return true
+			}
+		}
+		return false
+	})
+	// The pause is 300 ms. Within 150 ms no other flush may come.
+	s.omni.ResetRequests()
+	time.Sleep(150 * time.Millisecond)
+	for _, r := range s.omni.Requests() {
+		if r.Method != "GET" {
+			t.Fatalf("a request during the pause: %s %s", r.Method, r.Path)
+		}
+	}
+	s.waitFor("the records after the pause", func() bool { return s.entityByKey(siteID) != nil })
+	_ = s.stop()
+}
+
+func TestRunner_QueueSurvivesARestartOfTheAddon(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "queue.db")
+	s := newSystem(t, path)
+	s.omni.FailNext(omnitest.Fault{Method: "POST", PathPrefix: "/entities/batch", Status: 503, Times: 100000})
+	s.start(s.ha.URL, haToken)
+	s.waitFor("queued records", func() bool { return s.q.Len() >= 19 })
+	if err := s.stop(); err != nil {
+		t.Fatal(err)
+	}
+	waiting := s.q.Len()
+	_ = s.q.Close()
+
+	// A new process opens the same file and the network is back.
+	s2 := newSystem(t, path)
+	s2.start(s.ha.URL, haToken)
+	s2.waitFor("19 records", func() bool { return len(s2.omni.Entities()) == 19 })
+	if waiting == 0 {
+		t.Fatal("nothing waited")
+	}
+	_ = s2.stop()
+}

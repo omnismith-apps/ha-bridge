@@ -23,6 +23,8 @@ const usage = `usage:
   ha-bridge version
   ha-bridge schema plan    # exit 2 when changes are pending
   ha-bridge schema apply   # create what is missing, additive only
+  ha-bridge run            # read Home Assistant and write to Omnismith
+  ha-bridge run --dry-run  # print the records that run would create, write nothing
 `
 
 // Run runs one command and returns its exit code.
@@ -37,6 +39,8 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, getenv fu
 		return ExitOK
 	case "schema":
 		return runSchema(ctx, args[1:], stdout, stderr, getenv)
+	case "run":
+		return runRun(ctx, args[1:], stdout, stderr, getenv)
 	}
 	fmt.Fprintf(stderr, "unknown command %q\n%s", args[0], usage)
 	return ExitUsage

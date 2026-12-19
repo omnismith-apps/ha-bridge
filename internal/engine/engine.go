@@ -595,6 +595,35 @@ func (e *Engine) Heartbeat(now time.Time, queueDepth int, dropped uint64, lastEr
 	e.nonZero = nonZero
 }
 
+// PlanLine is one record that a snapshot gives.
+type PlanLine struct {
+	Template, Key, Name string
+}
+
+// Plan describes what ha-bridge would create for a snapshot. It reads and
+// writes nothing. It returns the records, the number of selected entities
+// and the estimate of metric points in 30 days.
+func Plan(o Options, snap hass.Snapshot, sample time.Duration) (lines []PlanLine, selected, estimate int) {
+	e := New(o)
+	v := newView(snap)
+	var states []hass.State
+	for _, id := range selection.Select(o.Rules, snap) {
+		states = append(states, v.states[id])
+	}
+	wants, ents := e.buildWants(v, states, true)
+	for _, w := range wants {
+		name, _ := w.rec.Attrs[catalog.AttrName].(string)
+		lines = append(lines, PlanLine{Template: w.rec.Template, Key: w.rec.Key, Name: name})
+	}
+	for _, en := range ents {
+		e.order = append(e.order, en)
+	}
+	return lines, len(e.order), e.EstimatePointsPerMonth(sample)
+}
+
+// SelectedCount returns the number of entities that the last sync selected.
+func (e *Engine) SelectedCount() int { return len(e.order) }
+
 // EstimatePointsPerMonth estimates the metric points that the selection
 // makes in 30 days: each numeric series once for each sample, each on/off
 // entity once for each hourly re-send, and the health points.

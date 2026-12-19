@@ -54,7 +54,8 @@ func runSchema(ctx context.Context, args []string, stdout, stderr io.Writer, get
 		}
 		return ExitOK
 	}
-	res, err := schema.Apply(ctx, c, catalog.Desired(), cur, slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: cfg.LogLevel})))
+	log := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: cfg.LogLevel}))
+	res, err := schema.Apply(ctx, c, catalog.Desired(), cur, log)
 	if err != nil {
 		var ce *schema.ConflictError
 		if errors.As(err, &ce) {
