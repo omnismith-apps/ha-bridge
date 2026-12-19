@@ -3,7 +3,11 @@ package engine_test
 import (
 	"context"
 	"errors"
+	"io"
+	"net/http"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,6 +21,7 @@ import (
 	"github.com/omnismith-apps/ha-bridge/internal/hass/hasstest"
 	"github.com/omnismith-apps/ha-bridge/internal/publish"
 	"github.com/omnismith-apps/ha-bridge/internal/queue"
+	"github.com/omnismith-apps/ha-bridge/internal/selection"
 )
 
 const haToken = "ha-test-token"
@@ -31,8 +36,28 @@ type system struct {
 	ids  publish.IDs
 	snap hass.Snapshot
 
+	// outage makes every request to Omnismith fail with a 503, without a network round trip.
+	outage atomic.Bool
+
 	cancel context.CancelFunc
 	done   chan error
+}
+
+// outageTransport answers 503 while the outage flag is set.
+type outageTransport struct{ s *system }
+
+func (o outageTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if !o.s.outage.Load() {
+		return http.DefaultTransport.RoundTrip(r)
+	}
+	if r.Body != nil {
+		_ = r.Body.Close()
+	}
+	body := `{"title":"Service Unavailable","status":503,"detail":"simulated outage"}`
+	return &http.Response{
+		StatusCode: http.StatusServiceUnavailable, Status: "503 Service Unavailable", Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1,
+		Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), Request: r,
+	}, nil
 }
 
 // fastTiming runs every timer in milliseconds.
@@ -52,7 +77,7 @@ func newSystem(t *testing.T, queuePath string) *system {
 	s.omni = omnitest.New()
 	t.Cleanup(s.omni.Close)
 	// No retries: a fault must reach the publisher at once.
-	c, err := omni.New(omni.Settings{BaseURL: s.omni.URL, Token: omnitest.Token, ProjectID: omnitest.ProjectID, Logger: quiet()})
+	c, err := omni.New(omni.Settings{BaseURL: s.omni.URL, Token: omnitest.Token, ProjectID: omnitest.ProjectID, Logger: quiet(), Transport: outageTransport{s}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,14 +101,17 @@ func newSystem(t *testing.T, queuePath string) *system {
 	return s
 }
 
-// start runs the runner in the background.
-func (s *system) start(haURL, token string) {
+// start runs the runner in the background with the default selection.
+func (s *system) start(haURL, token string) { s.startWith(haURL, token, selection.Rules{}) }
+
+// startWith runs the runner in the background.
+func (s *system) startWith(haURL, token string, rules selection.Rules) {
 	s.t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	s.cancel = cancel
 	s.t.Cleanup(cancel)
 	client := hass.Dial(ctx, haURL, token, quiet())
-	eng := engine.New(engine.Options{SiteID: siteID, AddonVersion: "0.1.0", Queue: s.q, IDs: s.ids, Reader: s.c, Log: quiet()})
+	eng := engine.New(engine.Options{SiteID: siteID, AddonVersion: "0.1.0", Rules: rules, Queue: s.q, IDs: s.ids, Reader: s.c, Log: quiet()})
 	s.done = make(chan error, 1)
 	go func() {
 		s.done <- engine.Run(ctx, engine.RunnerOptions{
@@ -116,8 +144,18 @@ func (s *system) waitFor(what string, cond func() bool) {
 	}
 }
 
+// entities returns the records of the fake Omnismith. The Values map of each record is a copy.
+// The map of omnitest is the live map of the server, so a test must not read it while the add-on writes.
+func (s *system) entities() []omnitest.EntitySnapshot {
+	all := s.omni.Entities()
+	for i := range all {
+		all[i].Values = s.omni.EntityValues(all[i].ID)
+	}
+	return all
+}
+
 func (s *system) entityByKey(key string) *omnitest.EntitySnapshot {
-	for _, e := range s.omni.Entities() {
+	for _, e := range s.entities() {
 		if e.ExternalKey == key {
 			return &e
 		}
@@ -157,7 +195,7 @@ func TestRunner_SamplesNumericValuesAndSendsOnOffChanges(t *testing.T) {
 		t.Errorf("sample = %q", got)
 	}
 	changed := time.Now().UTC().Truncate(time.Microsecond)
-	s.ha.SetState(hass.State{EntityID: "binary_sensor.garage_motion", State: "on", LastChanged: changed, Attributes: map[string]any{"device_class": "motion"}})
+	s.ha.Change("binary_sensor.garage_motion", "on", changed)
 	s.waitFor("a point for the change", func() bool {
 		for _, o := range s.omni.EntityMetrics(s.entityByKey(motionKey).ID)[catalog.AttrValue] {
 			if o.Value == "1" {

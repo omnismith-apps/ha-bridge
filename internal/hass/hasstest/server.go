@@ -133,6 +133,27 @@ func (s *Server) SetState(st hass.State) {
 	}})
 }
 
+// Change sets a new state value for an entity that exists. It keeps the
+// attributes, like Home Assistant does when only the value changes. A zero
+// changed time becomes the current time. It panics for an unknown entity,
+// because that is a mistake in the test.
+func (s *Server) Change(entityID, state string, changed time.Time) {
+	s.mu.Lock()
+	var st hass.State
+	found := false
+	for _, cur := range s.snap.States {
+		if cur.EntityID == entityID {
+			st, found = cur, true
+		}
+	}
+	s.mu.Unlock()
+	if !found {
+		panic("hasstest: no state for " + entityID)
+	}
+	st.State, st.LastChanged, st.LastUpdated = state, changed, time.Time{}
+	s.SetState(st)
+}
+
 // Emit sends an event to each connection that subscribed to its type.
 func (s *Server) Emit(ev Event) {
 	s.mu.Lock()

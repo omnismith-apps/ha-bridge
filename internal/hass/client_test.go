@@ -152,6 +152,17 @@ func TestClient_DeliversStateChanged(t *testing.T) {
 	}
 }
 
+func TestClient_ChangeKeepsTheAttributes(t *testing.T) {
+	srv := newServer(t)
+	_, events, _ := start(t, srv.URL, token)
+	expect(t, events, hass.EventReconnected)
+	srv.Change("sensor.kitchen_temperature", "23.0", time.Time{})
+	ev := expect(t, events, hass.EventStateChanged)
+	if ev.State.New.State != "23.0" || ev.State.New.Attributes["friendly_name"] != "Kitchen Temperature" || ev.State.New.LastChanged.IsZero() {
+		t.Fatalf("new state = %+v", ev.State.New)
+	}
+}
+
 func TestClient_DeliversRegistryUpdated(t *testing.T) {
 	srv := newServer(t)
 	_, events, _ := start(t, srv.URL, token)
