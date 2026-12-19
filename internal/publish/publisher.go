@@ -269,28 +269,64 @@ func (p *Publisher) dropItem(it queue.Item, reason string, err error) result {
 func (p *Publisher) upsertRecords(ctx context.Context, items []queue.Item) result {
 	var total result
 	for len(items) > 0 {
-		n := min(len(items), omni.MaxBatch)
-		total.merge(p.upsertBatch(ctx, items[:n]))
+		batch, ops, err := p.buildBatch(ctx, items)
+		if err != nil {
+			total.merge(p.failure(err))
+			return total
+		}
+		total.merge(p.upsertBatch(ctx, batch, ops))
 		if total.stop || total.err != nil {
 			return total
 		}
-		items = items[n:]
+		items = items[len(batch):]
 	}
 	return total
 }
 
-func (p *Publisher) upsertBatch(ctx context.Context, items []queue.Item) result {
-	ops := make([]omni.Upsert, len(items))
-	for i, it := range items {
-		attrs := make(map[string]any, len(it.Attrs)+len(it.Bools))
+// buildBatch takes items for one batch request and makes the operations. A
+// reference becomes the id of the record that it points to. The batch ends
+// before an item that points to a record of the same batch, because the id
+// of that record is not known until the batch is sent.
+func (p *Publisher) buildBatch(ctx context.Context, items []queue.Item) ([]queue.Item, []omni.Upsert, error) {
+	var ops []omni.Upsert
+	pending := map[string]bool{}
+	n := 0
+	for ; n < len(items) && n < omni.MaxBatch; n++ {
+		it := items[n]
+		attrs := make(map[string]any, len(it.Attrs)+len(it.Bools)+len(it.Refs))
 		for k, v := range it.Attrs {
 			attrs[k] = v
 		}
 		for k, v := range it.Bools {
 			attrs[k] = v
 		}
-		ops[i] = omni.Upsert{Template: it.Template, Key: it.Key, Attrs: attrs}
+		wait := false
+		for slug, ref := range it.Refs {
+			if _, known := p.ids.ID(ref.Template, ref.Key); !known && pending[recordID(ref.Template, ref.Key)] {
+				wait = true
+				break
+			}
+			id, res, err := p.resolve(ctx, ref.Template, ref.Key)
+			if err != nil {
+				return nil, nil, err
+			}
+			if res != resolved {
+				p.log.Warn("wrote a record without a reference to a record that is not there",
+					"record", name(it), "reference", slug, "target", ref.Key)
+				continue
+			}
+			attrs[slug] = id
+		}
+		if wait {
+			break
+		}
+		ops = append(ops, omni.Upsert{Template: it.Template, Key: it.Key, Attrs: attrs})
+		pending[recordID(it.Template, it.Key)] = true
 	}
+	return items[:n], ops, nil
+}
+
+func (p *Publisher) upsertBatch(ctx context.Context, items []queue.Item, ops []omni.Upsert) result {
 	results, err := p.c.BatchUpsert(ctx, ops)
 	if err != nil {
 		switch classify(err) {
@@ -298,8 +334,8 @@ func (p *Publisher) upsertBatch(ctx context.Context, items []queue.Item) result 
 			if len(items) > 1 {
 				// One item can be the cause. Send the items one by one.
 				var total result
-				for _, it := range items {
-					total.merge(p.upsertBatch(ctx, []queue.Item{it}))
+				for i, it := range items {
+					total.merge(p.upsertBatch(ctx, []queue.Item{it}, ops[i:i+1]))
 					if total.stop || total.err != nil {
 						return total
 					}

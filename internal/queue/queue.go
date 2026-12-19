@@ -31,6 +31,12 @@ type Metric struct {
 	At          time.Time
 }
 
+// Ref names a record that a reference attribute points to. The publisher
+// replaces it with the Omnismith id of the record when it sends the item.
+type Ref struct {
+	Template, Key string
+}
+
 // Item is one queued write. A KindMetric item holds the points of one
 // record. The record is Template and Key.
 type Item struct {
@@ -39,9 +45,11 @@ type Item struct {
 	Template string
 	Key      string
 	// Label names the record in log lines. It can be empty.
-	Label   string `json:",omitempty"`
-	Attrs   map[string]string
-	Bools   map[string]bool
+	Label string `json:",omitempty"`
+	Attrs map[string]string
+	Bools map[string]bool
+	// Refs maps the slug of a reference attribute to the record that it points to. Only KindRecord items use it.
+	Refs    map[string]Ref `json:",omitempty"`
 	At      time.Time
 	Metrics []Metric
 }

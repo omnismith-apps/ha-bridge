@@ -532,3 +532,73 @@ func TestIDs(t *testing.T) {
 		t.Fatal("an empty id removes the entry")
 	}
 }
+
+func siteRecord() queue.Item {
+	return queue.Item{Kind: queue.KindRecord, Template: catalog.TemplateSite, Key: "site", Attrs: map[string]string{catalog.AttrName: "Test site"}}
+}
+
+func deviceRecord() queue.Item {
+	return queue.Item{Kind: queue.KindRecord, Template: catalog.TemplateDevice, Key: "site:d1", Attrs: map[string]string{catalog.AttrName: "Device"},
+		Refs: map[string]queue.Ref{catalog.AttrSiteRef: {Template: catalog.TemplateSite, Key: "site"}}}
+}
+
+func entityWithRefs(key string) queue.Item {
+	it := record(key)
+	it.Refs = map[string]queue.Ref{
+		catalog.AttrSiteRef:   {Template: catalog.TemplateSite, Key: "site"},
+		catalog.AttrDeviceRef: {Template: catalog.TemplateDevice, Key: "site:d1"},
+	}
+	return it
+}
+
+func TestPublisher_ReferencesPointToTheIDsOfTheRecords(t *testing.T) {
+	e := newEnv(t)
+	// The three records are new and sit next to each other in the queue.
+	e.push(t, siteRecord(), deviceRecord(), entityWithRefs(keyA))
+	st, err := e.p.Flush(context.Background())
+	if err != nil || st.Sent != 3 || st.Dropped != 0 || e.q.Len() != 0 {
+		t.Fatalf("stats = %+v, err = %v, Len = %d", st, err, e.q.Len())
+	}
+	siteID, deviceID, entityID := e.idOf(t, "site"), e.idOf(t, "site:d1"), e.idOf(t, keyA)
+	if got := e.srv.EntityValues(deviceID)[catalog.AttrSiteRef]; got != siteID {
+		t.Errorf("the device points to %v, want the site %s", got, siteID)
+	}
+	values := e.srv.EntityValues(entityID)
+	if values[catalog.AttrSiteRef] != siteID || values[catalog.AttrDeviceRef] != deviceID {
+		t.Errorf("the entity points to %v and %v, want %s and %s", values[catalog.AttrSiteRef], values[catalog.AttrDeviceRef], siteID, deviceID)
+	}
+}
+
+func TestPublisher_ReferencesResolveByKeyAfterARestart(t *testing.T) {
+	e := newEnv(t)
+	e.push(t, siteRecord(), deviceRecord())
+	if _, err := e.p.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	p2 := publish.New(e.q, e.c, publish.NewIDs(), quiet())
+	e.push(t, entityWithRefs(keyA))
+	if st, err := p2.Flush(context.Background()); err != nil || st.Sent != 1 {
+		t.Fatalf("stats = %+v, err = %v", st, err)
+	}
+	values := e.srv.EntityValues(e.idOf(t, keyA))
+	if values[catalog.AttrSiteRef] != e.idOf(t, "site") || values[catalog.AttrDeviceRef] != e.idOf(t, "site:d1") {
+		t.Errorf("references = %v", values)
+	}
+}
+
+// A reference to a record that does not exist must not stop the record from being written.
+func TestPublisher_WritesTheRecordWithoutAReferenceThatCannotBeResolved(t *testing.T) {
+	e := newEnv(t)
+	e.push(t, entityWithRefs(keyA))
+	st, err := e.p.Flush(context.Background())
+	if err != nil || st.Sent != 1 || st.Dropped != 0 {
+		t.Fatalf("stats = %+v, err = %v", st, err)
+	}
+	values := e.srv.EntityValues(e.idOf(t, keyA))
+	if _, ok := values[catalog.AttrSiteRef]; ok {
+		t.Errorf("unexpected reference in %v", values)
+	}
+	if values[catalog.AttrName] != "Entity "+keyA {
+		t.Errorf("values = %v", values)
+	}
+}
