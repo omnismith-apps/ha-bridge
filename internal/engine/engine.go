@@ -907,6 +907,9 @@ func Plan(o Options, snap hass.Snapshot, sample time.Duration) (lines []PlanLine
 	return lines, len(e.order), low, high
 }
 
+// MinPointGap returns the minimum point gap of the engine. Zero means that each numeric change is a point.
+func (e *Engine) MinPointGap() time.Duration { return e.o.MinPointGap }
+
 // SelectedCount returns the number of entities that the last sync selected. It is safe to call from any goroutine.
 func (e *Engine) SelectedCount() int { return int(e.selected.Load()) }
 

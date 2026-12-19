@@ -221,7 +221,7 @@ func (r *runner) sync(ctx context.Context) bool {
 	}
 	if !r.synced {
 		r.synced = true
-		low, high := r.o.Engine.EstimatePointsPerMonth(r.o.SampleInterval, r.o.Engine.o.MinPointGap)
+		low, high := r.o.Engine.EstimatePointsPerMonth(r.o.SampleInterval, r.o.Engine.MinPointGap())
 		r.log.Info("ha-bridge is ready", "entities", r.o.Engine.SelectedCount(),
 			"estimated_points_per_month_min", low, "estimated_points_per_month_max", high)
 	}

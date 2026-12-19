@@ -1713,6 +1713,15 @@ func TestEngine_HeartbeatWritesTheLastErrorInItsOwnItem(t *testing.T) {
 	}
 }
 
+func TestEngine_MinPointGapIsTheOption(t *testing.T) {
+	if got := newEnv(t, selection.Rules{}).e.MinPointGap(); got != defaultGap {
+		t.Errorf("MinPointGap = %v, want %v", got, defaultGap)
+	}
+	if got := newEnvWith(t, selection.Rules{}, 0).e.MinPointGap(); got != 0 {
+		t.Errorf("MinPointGap = %v, want 0", got)
+	}
+}
+
 func TestEngine_EstimatePointsPerMonth(t *testing.T) {
 	en := newEnv(t, selection.Rules{})
 	en.sync(snapshot(t), t0)
