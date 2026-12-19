@@ -212,6 +212,13 @@ func TestAddonFiles(t *testing.T) {
 			t.Errorf("Dockerfile lacks %q", want)
 		}
 	}
+	if !strings.Contains(docker, `org.opencontainers.image.source="https://github.com/omnismith-apps/ha-bridge"`) {
+		t.Error("the Dockerfile must name the source repository, so that GHCR links the package to it")
+	}
+	// The queue file holds private data. The default data folder of the standalone mode must stay out of git.
+	if !slices.Contains(strings.Split(string(repoFile(t, ".gitignore")), "\n"), "/data/") {
+		t.Error(".gitignore must ignore /data/")
+	}
 	docs := string(repoFile(t, "ha_bridge/DOCS.md"))
 	for _, k := range keysOf(c.Schema) {
 		if !strings.Contains(docs, "`"+k+"`") {

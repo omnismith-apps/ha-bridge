@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/omnismith-apps/ha-bridge/internal/siteid"
@@ -30,8 +31,49 @@ func TestResolve_ReadsCoreUUID(t *testing.T) {
 	if got != "0123456789abcdef0123456789abcdef" {
 		t.Fatalf("id = %q", got)
 	}
-	if _, err := os.Stat(filepath.Join(data, "site_id")); err == nil {
-		t.Error("the Home Assistant id needs no file of its own")
+	// The id is stored, so that a later start keeps it even when core.uuid is not readable.
+	stored, err := os.ReadFile(filepath.Join(data, "site_id")) //nolint:gosec // a file of this test
+	if err != nil || strings.TrimSpace(string(stored)) != got {
+		t.Errorf("stored id = %q, %v", stored, err)
+	}
+}
+
+func TestResolve_AnUnreadableCoreFileOnALaterStartKeepsTheStoredID(t *testing.T) {
+	dir := t.TempDir()
+	core := filepath.Join(dir, "core.uuid")
+	data := filepath.Join(dir, "data")
+	write(t, core, `{"data": {"uuid": "first-core-id"}}`)
+	first, err := siteid.Resolve(core, data)
+	if err != nil || first != "first-core-id" {
+		t.Fatalf("first start: %q, %v", first, err)
+	}
+	write(t, core, `{broken`)
+	second, err := siteid.Resolve(core, data)
+	if err != nil || second != first {
+		t.Fatalf("a broken core.uuid changed the id: %q, %v", second, err)
+	}
+	if err := os.Remove(core); err != nil {
+		t.Fatal(err)
+	}
+	third, err := siteid.Resolve(core, data)
+	if err != nil || third != first {
+		t.Fatalf("a missing core.uuid changed the id: %q, %v", third, err)
+	}
+	// The stored id wins. A new id in core.uuid does not change the site.
+	write(t, core, `{"data": {"uuid": "other-core-id"}}`)
+	if got, _ := siteid.Resolve(core, data); got != first {
+		t.Fatalf("id = %q, want the stored id %q", got, first)
+	}
+}
+
+func TestResolve_ACoreIDFindsTheSameSiteAfterAReinstall(t *testing.T) {
+	dir := t.TempDir()
+	core := filepath.Join(dir, "core.uuid")
+	write(t, core, `{"data": {"uuid": "core-id"}}`)
+	a, _ := siteid.Resolve(core, filepath.Join(dir, "data-a"))
+	b, _ := siteid.Resolve(core, filepath.Join(dir, "data-b")) // the data folder is new, as after a reinstall
+	if a != "core-id" || b != "core-id" {
+		t.Fatalf("ids = %q, %q", a, b)
 	}
 }
 
@@ -100,6 +142,23 @@ func TestResolve_ReportsAnUnwritableDataFolder(t *testing.T) {
 	write(t, file, "x")
 	if _, err := siteid.Resolve("", filepath.Join(file, "data")); err == nil {
 		t.Fatal("want an error")
+	}
+}
+
+func TestLookup_PrefersTheStoredID(t *testing.T) {
+	dir := t.TempDir()
+	data := filepath.Join(dir, "data")
+	if err := os.MkdirAll(data, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(data, "site_id"), "stored-id\n")
+	core := filepath.Join(dir, "core.uuid")
+	write(t, core, `{"data": {"uuid": "core-id"}}`)
+	if id, ok := siteid.Lookup(core, data); !ok || id != "stored-id" {
+		t.Fatalf("Lookup = %q, %v", id, ok)
+	}
+	if id, ok := siteid.Lookup(core, filepath.Join(dir, "none")); !ok || id != "core-id" {
+		t.Fatalf("Lookup without a stored id = %q, %v", id, ok)
 	}
 }
 

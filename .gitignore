@@ -3,6 +3,9 @@
 /ha_bridge/ha-bridge
 coverage.out
 
+# Default data folder of the standalone mode: it holds the queue file with private data
+/data/
+
 # Local secrets: never commit tokens
 .env
 

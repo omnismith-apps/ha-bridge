@@ -246,3 +246,27 @@ func TestCheckHome(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A dry run reads Home Assistant only. It needs no Omnismith token and no project id.
+func TestLoadDryRun_NeedsNoOmnismithSettings(t *testing.T) {
+	cfg, err := config.LoadDryRun(envOf(map[string]string{"HA_URL": "http://ha.example.test:8123", "HA_TOKEN": "ha-1", "HA_BRIDGE_INCLUDE": "sensor.a*"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.HAURL != "http://ha.example.test:8123" || len(cfg.Include) != 1 || cfg.Mode != config.ModeStandalone {
+		t.Errorf("cfg = %+v", cfg)
+	}
+	// The other checks stay on.
+	if _, err := config.LoadDryRun(envOf(map[string]string{"HA_BRIDGE_SAMPLE_INTERVAL": "10s"})); err == nil {
+		t.Error("an interval out of range must be an error")
+	}
+	// The add-on mode has the same rule.
+	path := writeOptions(t, `{"site_name": "Test site"}`)
+	cfg, err = config.LoadAddonDryRun(path, envOf(map[string]string{"SUPERVISOR_TOKEN": "sup"}))
+	if err != nil || cfg.SiteName != "Test site" || cfg.HAToken != "sup" {
+		t.Errorf("add-on dry run: %+v, %v", cfg, err)
+	}
+	if _, err := config.LoadEnv(envOf(nil)); err == nil {
+		t.Error("a normal load still needs the token")
+	}
+}

@@ -11,6 +11,7 @@ COPY ha-bridge /usr/bin/ha-bridge
 
 ENTRYPOINT ["/usr/bin/ha-bridge", "run"]
 
-LABEL io.hass.type="addon" \
+LABEL org.opencontainers.image.source="https://github.com/omnismith-apps/ha-bridge" \
+      io.hass.type="addon" \
       io.hass.arch="${BUILD_ARCH}" \
       io.hass.version="${BUILD_VERSION}"

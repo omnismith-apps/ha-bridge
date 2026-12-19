@@ -227,6 +227,25 @@ func TestCLI_RunDryRunWritesNothing(t *testing.T) {
 	}
 }
 
+func TestCLI_RunDryRunNeedsNoOmnismithSettings(t *testing.T) {
+	f := newFixture(t)
+	delete(f.env, "OMNISMITH_ACCESS_TOKEN")
+	delete(f.env, "OMNISMITH_PROJECT_ID")
+	delete(f.env, "OMNISMITH_BASE_URL")
+	code, out, errb := f.run(context.Background(), "run", "--dry-run")
+	if code != 0 || !strings.Contains(out, "selected entities: 13") {
+		t.Fatalf("exit code = %d\n%s%s", code, out, errb)
+	}
+	if got := len(f.omni.Requests()); got != 0 {
+		t.Errorf("a dry run sent %d requests to Omnismith", got)
+	}
+	// The real run still needs them.
+	code, _, errb = f.run(context.Background(), "run")
+	if code != 1 || !strings.Contains(errb, "OMNISMITH_ACCESS_TOKEN") {
+		t.Fatalf("exit code = %d, stderr = %q", code, errb)
+	}
+}
+
 func TestCLI_RunNeedsHomeAssistantSettings(t *testing.T) {
 	f := newFixture(t)
 	delete(f.env, "HA_URL")

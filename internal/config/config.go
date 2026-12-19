@@ -85,6 +85,15 @@ func Load(getenv func(string) string) (Config, error) {
 	return LoadEnv(getenv)
 }
 
+// LoadDryRun is Load for a dry run. A dry run reads Home Assistant only, so
+// it needs no Omnismith token and no project id.
+func LoadDryRun(getenv func(string) string) (Config, error) {
+	if getenv(EnvSupervisorToken) != "" {
+		return LoadAddonDryRun(AddonOptionsPath, getenv)
+	}
+	return loadEnv(getenv, false)
+}
+
 // addonOptions is the shape of the options file. The names are the option
 // keys of the add-on. The intervals are in seconds.
 type addonOptions struct {
@@ -102,6 +111,15 @@ type addonOptions struct {
 // LoadAddon reads the options file of the add-on. The Home Assistant token
 // comes from SUPERVISOR_TOKEN.
 func LoadAddon(optionsPath string, getenv func(string) string) (Config, error) {
+	return loadAddon(optionsPath, getenv, true)
+}
+
+// LoadAddonDryRun is LoadAddon without the check for the Omnismith token and the project id.
+func LoadAddonDryRun(optionsPath string, getenv func(string) string) (Config, error) {
+	return loadAddon(optionsPath, getenv, false)
+}
+
+func loadAddon(optionsPath string, getenv func(string) string, needOmnismith bool) (Config, error) {
 	raw, err := os.ReadFile(optionsPath) //nolint:gosec // the path is a fixed location or a test file
 	if err != nil {
 		return Config{}, fmt.Errorf("read the add-on options: %w", err)
@@ -125,10 +143,10 @@ func LoadAddon(optionsPath string, getenv func(string) string) (Config, error) {
 		DataDir:        AddonDataDir,
 	}
 	var errs []error
-	if cfg.OmniToken == "" {
+	if needOmnismith && cfg.OmniToken == "" {
 		errs = append(errs, errors.New("option omnismith_token is not set"))
 	}
-	if cfg.ProjectID == "" {
+	if needOmnismith && cfg.ProjectID == "" {
 		errs = append(errs, errors.New("option project_id is not set"))
 	}
 	if o.SampleInterval != nil {
@@ -149,7 +167,9 @@ func LoadAddon(optionsPath string, getenv func(string) string) (Config, error) {
 }
 
 // LoadEnv reads the standalone settings from environment variables.
-func LoadEnv(getenv func(string) string) (Config, error) {
+func LoadEnv(getenv func(string) string) (Config, error) { return loadEnv(getenv, true) }
+
+func loadEnv(getenv func(string) string, needOmnismith bool) (Config, error) {
 	get := func(k string) string { return strings.TrimSpace(getenv(k)) }
 	cfg := Config{
 		Mode:           ModeStandalone,
@@ -166,10 +186,10 @@ func LoadEnv(getenv func(string) string) (Config, error) {
 		DataDir:        get(EnvDataDir),
 	}
 	var errs []error
-	if cfg.OmniToken == "" {
+	if needOmnismith && cfg.OmniToken == "" {
 		errs = append(errs, fmt.Errorf("%s is not set", EnvOmniToken))
 	}
-	if cfg.ProjectID == "" {
+	if needOmnismith && cfg.ProjectID == "" {
 		errs = append(errs, fmt.Errorf("%s is not set", EnvProjectID))
 	}
 	for _, d := range []struct {

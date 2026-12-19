@@ -51,7 +51,11 @@ func runRun(ctx context.Context, args []string, stdout, stderr io.Writer, getenv
 		fmt.Fprintf(stderr, "run: unexpected argument %q\n%s", fs.Arg(0), usage)
 		return ExitUsage
 	}
-	cfg, err := config.Load(getenv)
+	load := config.Load
+	if *dryRun {
+		load = config.LoadDryRun
+	}
+	cfg, err := load(getenv)
 	if err == nil {
 		err = cfg.CheckHome()
 	}
